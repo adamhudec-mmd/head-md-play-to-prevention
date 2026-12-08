@@ -189,6 +189,33 @@ details.group > summary::-webkit-details-marker { display: none; }
 .pal-btns { display: inline-flex; gap: 4px; }
 .pal-minus, .pal-plus { min-width: 22px; font-weight: bold; }
 .row.colors label { align-self: start; padding-top: 3px; }
+/* saved lo-fi palettes: a color strip + name, × on hover deletes */
+.pal-list { display: contents; }
+.pal-chip {
+  position: relative;
+  display: inline-flex; align-items: center; gap: 4px;
+  max-width: 106px;
+  text-align: left;
+}
+.pal-chip .strip {
+  display: inline-flex; flex: none;
+  width: 32px; height: 12px;
+  box-shadow: 0 0 0 1px var(--dk);
+}
+.pal-chip .strip i { flex: 1; }
+.pal-chip .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pal-chip.active { background: #e9c6ff; }
+.pal-chip .x {
+  position: absolute;
+  top: -5px; right: -5px;
+  width: 12px; height: 12px;
+  display: none; place-items: center;
+  font-size: 10px; line-height: 1;
+  color: #8a0050; font-weight: bold;
+  background: var(--face);
+  box-shadow: inset -1px -1px var(--dk), inset 1px 1px var(--hi);
+}
+.pal-chip:hover .x { display: grid; }
 .btn:disabled { opacity: .45; cursor: default; }
 input[type=color] {
   width: 34px; height: 22px;

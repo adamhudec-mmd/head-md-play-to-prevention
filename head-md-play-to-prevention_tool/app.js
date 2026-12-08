@@ -767,6 +767,7 @@ function buildUI() {
       row.appendChild(label);
       row.appendChild(sw);
       det.appendChild(row);
+      if (g.id === 'lofi') det.appendChild(buildSavedPalettes());
     }
     panel.appendChild(det);
   }
@@ -775,12 +776,13 @@ function buildUI() {
 function syncControl(id) {
   const c = controls[id];
   if (!c) return;
-  if (id === 'palCount') { syncPaletteCount(); return; }
+  if (id === 'palCount') { syncPaletteCount(); markSavedPalette(); return; }
   const v = state[id];
   c.input.value = v;
   if (c.output) c.output.textContent = c.p.type === 'range' ? fmt(c.p, v) : '';
   if (c.label) c.label.classList.toggle('changed', v !== c.p.value);
   if (id === 'pixelate') updateResInfo();
+  if (c.wrap) markSavedPalette();   // a lo-fi swatch changed
 }
 const syncAll = () => ALL.forEach((p) => syncControl(p.id));
 
@@ -834,6 +836,118 @@ function removePaletteColor(k) {
   cols.splice(k, 1);
   setPalette(cols);
   status(`🎨 removed color ${k + 1}: ${cols.length} colors`);
+}
+
+/* ---- saved palettes: kept in this browser (localStorage) ---- */
+const PAL_KEY = 'dreamrot.palettes';
+const isHex = (c) => typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c);
+let savedPals = (() => {
+  try {
+    const v = JSON.parse(localStorage.getItem(PAL_KEY));
+    return Array.isArray(v) ? v.filter((s) => s && typeof s.name === 'string' && Array.isArray(s.colors)
+      && s.colors.length >= BY_ID.palCount.min && s.colors.length <= PAL_MAX && s.colors.every(isHex)) : [];
+  } catch { return []; }
+})();
+const storePals = () => { try { localStorage.setItem(PAL_KEY, JSON.stringify(savedPals)); return true; } catch { return false; } };
+const samePal = (a, b) => a.length === b.length && a.every((c, k) => c.toLowerCase() === b[k].toLowerCase());
+
+function buildSavedPalettes() {
+  const row = document.createElement('div');
+  row.className = 'row colors';
+  const label = document.createElement('label');
+  label.textContent = 'Saved';
+  label.title = 'Your saved palettes, kept in this browser\nClick one to load it · hover it and click × to delete it';
+  const box = document.createElement('div');
+  box.className = 'swatches pal-saved';
+  const list = document.createElement('span');
+  list.className = 'pal-list';
+  const save = document.createElement('button');
+  save.className = 'btn small';
+  save.textContent = '+ Save palette';
+  save.title = 'Save the current colors under a name, to load them again later';
+  save.addEventListener('click', saveCurrentPalette);
+  box.append(list, save);
+  row.append(label, box);
+  controls.savedPals = { list };
+  renderSavedPalettes();
+  return row;
+}
+
+function renderSavedPalettes() {
+  const { list } = controls.savedPals;
+  list.innerHTML = '';
+  savedPals.forEach((s, i) => {
+    const b = document.createElement('button');
+    b.className = 'btn small pal-chip';
+    b.dataset.i = i;
+    b.title = `${s.name} · ${s.colors.length} colors\nClick to load · × to delete`;
+    const strip = document.createElement('span');
+    strip.className = 'strip';
+    for (const c of s.colors) {
+      const d = document.createElement('i');
+      d.style.background = c;
+      strip.appendChild(d);
+    }
+    const name = document.createElement('span');
+    name.className = 'name';
+    name.textContent = s.name;
+    const x = document.createElement('span');
+    x.className = 'x';
+    x.textContent = '×';
+    x.title = 'Delete this saved palette';
+    x.addEventListener('click', (e) => { e.stopPropagation(); deleteSavedPalette(i); });
+    b.append(strip, name, x);
+    b.addEventListener('click', () => loadSavedPalette(i));
+    list.appendChild(b);
+  });
+  markSavedPalette();
+}
+
+// highlight the saved palette that matches the current colors
+function markSavedPalette() {
+  if (!controls.savedPals) return;
+  const cur = palColors();
+  controls.savedPals.list.querySelectorAll('.pal-chip').forEach((b) =>
+    b.classList.toggle('active', samePal(savedPals[+b.dataset.i].colors, cur)));
+}
+
+function saveCurrentPalette() {
+  const cols = palColors();
+  const same = savedPals.find((s) => samePal(s.colors, cols));
+  if (same) { status(`these colors are already saved as "${same.name}"`); return; }
+  let n = savedPals.length + 1;
+  while (savedPals.some((s) => s.name === `palette ${n}`)) n++;
+  let name = prompt('Name this palette:', `palette ${n}`);
+  if (name === null) return;
+  name = name.trim().slice(0, 40);
+  if (!name) return;
+  const at = savedPals.findIndex((s) => s.name === name);
+  if (at >= 0) {
+    if (!confirm(`Replace the saved palette "${name}" with the current colors?`)) return;
+    savedPals[at] = { name, colors: cols };
+  } else {
+    savedPals.push({ name, colors: cols });
+  }
+  renderSavedPalettes();
+  status(storePals() ? `🎨 saved palette "${name}" (${cols.length} colors)`
+    : `🎨 "${name}" saved for now, but this browser blocks storage, so it will be gone after a reload`);
+}
+
+function loadSavedPalette(i) {
+  const s = savedPals[i];
+  setPalette(s.colors.slice());
+  let note = '';
+  if (!state.palMode) { setParam('palMode', 1); note = ' (palette lock turned on)'; }
+  status(`🎨 loaded "${s.name}": ${s.colors.length} colors${note}`);
+}
+
+function deleteSavedPalette(i) {
+  const s = savedPals[i];
+  if (!confirm(`Delete the saved palette "${s.name}"?`)) return;
+  savedPals.splice(i, 1);
+  storePals();
+  renderSavedPalettes();
+  status(`🎨 deleted palette "${s.name}"`);
 }
 
 function setParam(id, v, fromUser = false) {
