@@ -1,10 +1,12 @@
 /* =====================================================================
    gif.js — animated GIF encoder for DREAMROT.EXE
 
-   const pb = new DreamrotGIF.PaletteBuilder(totalPixels);
+   const pb = new DreamrotGIF.PaletteBuilder(totalPixels, undefined, transparent);
    pb.add(rgba) for every frame                  → collects the colors
    const pal = pb.finish()                       → exact palette if ≤ 256 colors,
                                                    otherwise median cut to 256
+   transparent = true: pixels under 50% opacity become the GIF's transparent color
+   (one palette slot is kept for it, and each frame is cleared before the next).
    const enc = new DreamrotGIF.Encoder(w, h, pal);
    enc.addFrame(DreamrotGIF.indexFrame(rgba, w, h, pal, flipY), delayCs)
    const bytes = enc.finish()                    → Uint8Array, loops forever
@@ -35,18 +37,22 @@
 
   /* ---------------- palette ---------------- */
   class PaletteBuilder {
-    constructor(totalPixels, maxSamples = 300000) {
+    constructor(totalPixels, maxSamples = 300000, transparent = false) {
       this.exact = new Map();
       this.overflow = false;
       this.samples = [];
       this.step = Math.max(1, Math.ceil(totalPixels / maxSamples));
+      this.transparent = transparent;
+      this.sawClear = false;          // a pixel was clear, so the palette needs a transparent slot
     }
     add(rgba) {
       const n = rgba.length >> 2;
+      const tr = this.transparent;
       if (!this.overflow) {
         const ex = this.exact;
         let last = -1;
         for (let i = 0; i < n; i++) {
+          if (tr && rgba[(i << 2) + 3] < 128) { this.sawClear = true; continue; }
           const c = rgbOf(rgba, i << 2);
           if (c === last) continue;
           last = c;
@@ -56,11 +62,16 @@
           }
         }
       }
-      for (let i = 0; i < n; i += this.step) this.samples.push(rgbOf(rgba, i << 2));
+      for (let i = 0; i < n; i += this.step) {
+        if (tr && rgba[(i << 2) + 3] < 128) { this.sawClear = true; continue; }
+        this.samples.push(rgbOf(rgba, i << 2));
+      }
     }
     finish(maxColors = 256) {
-      const colors = this.overflow ? medianCut(Uint32Array.from(this.samples), maxColors) : [...this.exact.keys()];
-      return new Palette(colors.length ? colors : [0], !this.overflow);
+      const room = this.sawClear ? maxColors - 1 : maxColors;   // one slot for transparency
+      const exact = !this.overflow && this.exact.size <= room;
+      const colors = exact ? [...this.exact.keys()] : medianCut(Uint32Array.from(this.samples), room);
+      return new Palette(colors.length || this.sawClear ? colors : [0], exact, this.sawClear);
     }
   }
 
@@ -102,9 +113,11 @@
   }
 
   class Palette {
-    constructor(colors, exact) {
-      this.colors = colors;
-      this.size = colors.length;
+    constructor(colors, exact, transparent = false) {
+      this.colors = colors;                        // real colors only
+      this.colorCount = colors.length;
+      this.transparent = transparent ? colors.length : -1;   // index of the clear slot, after the colors
+      this.size = colors.length + (transparent ? 1 : 0);
       this.bits = Math.max(1, Math.ceil(Math.log2(this.size)));   // table has 2^bits entries
       this.exact = exact;
       this.map = new Map(colors.map((c, i) => [c, i]));
@@ -122,7 +135,7 @@
       if (i >= 0) return i;
       const r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
       let bd = Infinity;
-      for (let k = 0; k < this.size; k++) {
+      for (let k = 0; k < this.colorCount; k++) {
         const dr = r - this.r[k], dg = g - this.g[k], db = b - this.b[k];
         const d = 2 * dr * dr + 4 * dg * dg + 3 * db * db;
         if (d < bd) { bd = d; i = k; }
@@ -138,12 +151,15 @@
   }
 
   // RGBA pixels → palette indices. flipY for WebGL readPixels (bottom row first).
+  // With a transparent slot, pixels under 50% opacity get it.
   function indexFrame(rgba, w, h, pal, flipY = false, out = new Uint8Array(w * h)) {
     let lastC = -1, lastI = 0;
+    const tr = pal.transparent;
     for (let y = 0; y < h; y++) {
       let o = (flipY ? h - 1 - y : y) * w * 4;
       const d = y * w;
       for (let x = 0; x < w; x++, o += 4) {
+        if (tr >= 0 && rgba[o + 3] < 128) { out[d + x] = tr; continue; }
         const c = rgbOf(rgba, o);
         if (c !== lastC) { lastC = c; lastI = pal.index(c); }
         out[d + x] = lastI;
@@ -182,10 +198,13 @@
 
     writeFrame(indices, delay) {
       const o = this.out;
+      const tr = this.pal.transparent;
       o.u8(0x21); o.u8(0xf9); o.u8(4);
-      o.u8(0x04);                               // disposal: leave the frame in place
+      // opaque: leave the frame in place (disposal 1). With transparency: clear it before the
+      // next frame (disposal 2) so earlier frames never show through the clear pixels.
+      o.u8(tr >= 0 ? 0x09 : 0x04);
       o.u16(Math.min(65535, Math.max(2, delay)));
-      o.u8(0); o.u8(0);
+      o.u8(tr >= 0 ? tr : 0); o.u8(0);
       o.u8(0x2c); o.u16(0); o.u16(0); o.u16(this.w); o.u16(this.h); o.u8(0);
       this.lzw(indices, Math.max(2, this.pal.bits));
       this.frames++;

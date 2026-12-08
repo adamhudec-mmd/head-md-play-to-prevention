@@ -103,6 +103,11 @@ body {
   background: #000;
 }
 .stage canvas { display: block; }
+/* transparent image: show a checkerboard where it is clear */
+.stage canvas.alpha {
+  background: repeating-conic-gradient(#cfc8d6 0 25%, #fff 0 50%) 0 0 / 16px 16px;
+}
+.check.off { opacity: 0.45; cursor: default; }
 
 .compare-tag {
   position: absolute;

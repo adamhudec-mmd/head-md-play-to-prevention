@@ -176,6 +176,7 @@ uniform sampler2D uTex;
 uniform vec2  uRes;
 uniform float uUnit, uTime, uStepTime, uSeed, uBypass;
 uniform float uLoop;   // seamless loop length in seconds (0 = off); uTime then runs 0 → uLoop and wraps
+uniform float uAlpha;  // 1 = keep the image's transparency (texture is premultiplied), 0 = transparent areas read as black
 
 uniform float uPixelate, uCurve, uWaveAmp, uWaveFreq, uMelt, uSwirl, uBoil, uGlitch, uMirror, uKaleido;
 uniform float uRgbShift, uGhost, uGhostOffset;
@@ -246,22 +247,33 @@ vec3 grad4(float t) {
   return mix(uC2, uC3, t - 2.0);
 }
 
-float lumAt(vec2 uv) { return lum(texture2D(uTex, uv).rgb); }
+// texture read, premultiplied: rgb is already multiplied by alpha, so transparent areas are
+// black with alpha 0 (exactly the old filled-with-black look when transparency is off).
+// With transparency kept, anything pushed in from beyond the image edge is clear.
+vec4 tex(vec2 uv) {
+  if (uAlpha > 0.5 && (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)) return vec4(0.0);
+  return texture2D(uTex, uv);
+}
+vec2 lumAt(vec2 uv) { vec4 c = tex(uv); return vec2(lum(c.rgb), c.a); }   // brightness + opacity
 
 // box-filtered sample: a big pixel shows the average of its area, not one random speck
-vec3 samp(vec2 uv, vec2 box) {
-  if (box.x == 0.0) return texture2D(uTex, uv).rgb;
-  vec3 s = vec3(0.0);
+vec4 samp(vec2 uv, vec2 box) {
+  if (box.x == 0.0) return tex(uv);
+  vec4 s = vec4(0.0);
   for (int y = -1; y <= 1; y++)
     for (int x = -1; x <= 1; x++)
-      s += texture2D(uTex, uv + vec2(float(x), float(y)) * box * 0.33).rgb;
+      s += tex(uv + vec2(float(x), float(y)) * box * 0.33);
   return s / 9.0;
 }
 
 float cdist(vec3 a, vec3 b) { vec3 d = a - b; return dot(d * d, vec3(0.3, 0.59, 0.11)); }
 
 void main() {
-  if (uBypass > 0.5) { gl_FragColor = vec4(texture2D(uTex, vUv).rgb, 1.0); return; }
+  if (uBypass > 0.5) {
+    vec4 o = texture2D(uTex, vUv);
+    gl_FragColor = uAlpha > 0.5 ? vec4(o.rgb / max(o.a, 1e-4), o.a) : vec4(o.rgb, 1.0);
+    return;
+  }
   float aspect = uRes.x / uRes.y;
 
   /* ---- low-res grid: the whole frame is snapped to big pixels ---- */
@@ -339,37 +351,44 @@ void main() {
     uv.x += uGlitch * 0.03 * smoothstep(0.04, 0.0, abs(uv.y - band)) * sin(uv.y * 400.0 + ph(30.0));
   }
 
-  /* ---- sample with RGB split ---- */
-  vec3 col;
+  /* ---- sample with RGB split (premultiplied: color and opacity travel together) ---- */
+  vec4 pm;
   if (uRgbShift > 0.0) {
     vec2 sh = vec2(uRgbShift * uUnit / uRes.x, uRgbShift * uUnit * 0.3 / uRes.y);
-    col = vec3(samp(uv + sh, box).r, samp(uv, box).g, samp(uv - sh, box).b);
+    vec4 sr = samp(uv + sh, box), sg = samp(uv, box), sb = samp(uv - sh, box);
+    pm = vec4(sr.r, sg.g, sb.b, max(sr.a, max(sg.a, sb.a)));   // colored fringes spill past the edge
   } else {
-    col = samp(uv, box);
+    pm = samp(uv, box);
   }
 
   /* ---- ghost / double vision ---- */
   if (uGhost > 0.0) {
     vec2 go = vec2(uGhostOffset * 0.06, -uGhostOffset * 0.03) + 0.004 * vec2(sin(ph(1.3)), cos(ph(1.1)));
-    col = mix(col, samp(uv + go, box), uGhost * 0.5);
+    pm = mix(pm, samp(uv + go, box), uGhost * 0.5);
   }
+
+  // from here on col is the plain color and alpha its opacity (always 1 without transparency)
+  float alpha = uAlpha > 0.5 ? clamp(pm.a, 0.0, 1.0) : 1.0;
+  vec3 col = uAlpha > 0.5 ? pm.rgb / max(pm.a, 1e-4) : pm.rgb;
 
   /* ---- sobel (ink lines + clay relief) ---- */
   vec2 grad = vec2(0.0);
   float edge = 0.0;
   if (uInk > 0.0 || uClay > 0.0) {
     vec2 px = vec2(max(uInkWidth * uUnit, cellPx)) / uRes;
-    float tl = lumAt(uv + px * vec2(-1.0,  1.0));
-    float t  = lumAt(uv + px * vec2( 0.0,  1.0));
-    float tr = lumAt(uv + px * vec2( 1.0,  1.0));
-    float l  = lumAt(uv + px * vec2(-1.0,  0.0));
-    float r  = lumAt(uv + px * vec2( 1.0,  0.0));
-    float bl = lumAt(uv + px * vec2(-1.0, -1.0));
-    float b  = lumAt(uv + px * vec2( 0.0, -1.0));
-    float br = lumAt(uv + px * vec2( 1.0, -1.0));
-    float gx = -tl - 2.0 * l - bl + tr + 2.0 * r + br;
-    float gy =  tl + 2.0 * t + tr - bl - 2.0 * b - br;
-    grad = vec2(gx, gy);
+    vec2 tl = lumAt(uv + px * vec2(-1.0,  1.0));
+    vec2 t  = lumAt(uv + px * vec2( 0.0,  1.0));
+    vec2 tr = lumAt(uv + px * vec2( 1.0,  1.0));
+    vec2 l  = lumAt(uv + px * vec2(-1.0,  0.0));
+    vec2 r  = lumAt(uv + px * vec2( 1.0,  0.0));
+    vec2 bl = lumAt(uv + px * vec2(-1.0, -1.0));
+    vec2 b  = lumAt(uv + px * vec2( 0.0, -1.0));
+    vec2 br = lumAt(uv + px * vec2( 1.0, -1.0));
+    vec2 gx = -tl - 2.0 * l - bl + tr + 2.0 * r + br;
+    vec2 gy =  tl + 2.0 * t + tr - bl - 2.0 * b - br;
+    // .x = brightness edges; with transparency the cut-out shape counts as an edge too,
+    // so ink outlines the silhouette and clay bevels it whatever color the button is
+    grad = vec2(gx.x, gy.x) + uAlpha * vec2(gx.y, gy.y);
     edge = length(grad);
   }
 
@@ -414,8 +433,11 @@ void main() {
   /* ---- paper fill + ink lines ---- */
   col = mix(col, uPaperColor, uInkFill);
   if (uInk > 0.0) {
-    float line = smoothstep(uInkThresh, uInkThresh * 1.4 + 0.05, edge);
-    col = mix(col, uInkColor, line * uInk);
+    // ink laid over the image; outside the shape it adds opacity, so outlines show on clear areas
+    float line = smoothstep(uInkThresh, uInkThresh * 1.4 + 0.05, edge) * uInk;
+    float na = line + alpha * (1.0 - line);
+    col = (uInkColor * line + col * alpha * (1.0 - line)) / max(na, 1e-4);
+    alpha = na;
   }
 
   /* ---- ordered dither ---- */
@@ -441,6 +463,7 @@ void main() {
   col *= 1.0 - uFlicker * 0.35 * hash(vec2(floor(uTime * 18.0), uSeed * 10.0));
   col *= 1.0 - uVignette * smoothstep(0.25, 0.85, length(suv - 0.5) * 1.2);
   col = mix(col, vec3(0.0), outside);
+  alpha *= 1.0 - outside * uAlpha;
   col = clamp(col, 0.0, 1.0);
 
   /* ---- palette lock: the final image uses ONLY these 4 colors ---- */
@@ -459,9 +482,10 @@ void main() {
       d = cdist(c, uP3);       if (d < bdist) { best = uP3; }
       col = best;
     }
+    alpha = step(0.5, alpha);   // palette lock = only these colors + fully clear, no soft edges
   }
 
-  gl_FragColor = vec4(col, 1.0);
+  gl_FragColor = vec4(col * step(0.002, alpha), alpha);
 }`;
 
 /* ---------------------------------------------------------------------
@@ -505,20 +529,23 @@ gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
 gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
 gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);   // the shader reads premultiplied color + opacity
 gl.uniform1i(loc('uTex'), 0);
 
 const MAX_SRC = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), 4096);
 
-function upload(src) {
+let texAlpha = false;      // the uploaded image keeps its transparent background
+function upload(im) {
   gl.bindTexture(gl.TEXTURE_2D, tex);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, im.src);
+  texAlpha = !!(im.hasAlpha && im.keepAlpha);
 }
 
 /* ---------------------------------------------------------------------
    STATE
    --------------------------------------------------------------------- */
 let state = { ...DEFAULTS };
-let images = [];          // { name, src: canvas, thumb: dataURL, placeholder? }
+let images = [];          // { name, src: canvas, thumb: dataURL, hasAlpha?, keepAlpha?, placeholder? }
 let current = -1;
 let time = 0;
 let animate = true;
@@ -552,6 +579,7 @@ function draw(w, h) {
   gl.uniform1f(loc('uStepTime'), Math.floor(t * fps) / fps);
   gl.uniform1f(loc('uSeed'), seed);
   gl.uniform1f(loc('uBypass'), bypass ? 1 : 0);
+  gl.uniform1f(loc('uAlpha'), texAlpha ? 1 : 0);
   for (const p of ALL) {
     const l = loc(uName(p.id));
     if (!l) continue;
@@ -851,24 +879,29 @@ function loadImage(url) {
   });
 }
 
+// the image is kept with its transparency; the shader decides whether clear areas stay clear
 function makeSource(drawable, w, h) {
   const s = Math.min(1, MAX_SRC / Math.max(w, h));
   const c = document.createElement('canvas');
   c.width = Math.max(1, Math.round(w * s));
   c.height = Math.max(1, Math.round(h * s));
-  const x = c.getContext('2d');
-  x.fillStyle = '#000';
-  x.fillRect(0, 0, c.width, c.height);
-  x.drawImage(drawable, 0, 0, c.width, c.height);
+  c.getContext('2d').drawImage(drawable, 0, 0, c.width, c.height);
   return c;
 }
 
-function makeThumb(src) {
+// does any pixel let the background through?
+function hasTransparency(c) {
+  const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+  for (let i = 3; i < d.length; i += 4) if (d[i] < 255) return true;
+  return false;
+}
+
+function makeThumb(src, alpha = false) {
   const t = document.createElement('canvas');
   t.height = 68;
   t.width = Math.max(1, Math.round((src.width / src.height) * 68));
   t.getContext('2d').drawImage(src, 0, 0, t.width, t.height);
-  return t.toDataURL('image/jpeg', 0.8);
+  return alpha ? t.toDataURL('image/png') : t.toDataURL('image/jpeg', 0.8);
 }
 
 async function addFiles(files) {
@@ -876,13 +909,16 @@ async function addFiles(files) {
   if (!list.length) { status('no images in that drop'); return; }
   // drop the placeholder once real images arrive
   images = images.filter((im) => !im.placeholder);
-  let added = 0;
+  let added = 0, clear = 0;
   for (const f of list) {
     const url = URL.createObjectURL(f);
     try {
       const img = await loadImage(url);
       const src = makeSource(img, img.naturalWidth, img.naturalHeight);
-      images.push({ name: (f.name || 'pasted').replace(/\.[^.]+$/, ''), src, thumb: makeThumb(src) });
+      // JPEGs can't be transparent; everything else is checked. Transparent images keep it by default.
+      const hasAlpha = !/jpe?g/i.test(f.type) && hasTransparency(src);
+      if (hasAlpha) clear++;
+      images.push({ name: (f.name || 'pasted').replace(/\.[^.]+$/, ''), src, thumb: makeThumb(src, hasAlpha), hasAlpha, keepAlpha: hasAlpha });
       added++;
     } catch {
       status(`could not read ${f.name}`);
@@ -892,7 +928,8 @@ async function addFiles(files) {
   }
   if (added) {
     select(images.length - added);
-    status(`fed ${added} image${added > 1 ? 's' : ''}`);
+    const note = clear ? ` · ${clear > 1 ? clear + ' have' : added > 1 ? '1 has' : 'it has'} a transparent background, kept clear (untick "Transparent BG" to fill it)` : '';
+    status(`fed ${added} image${added > 1 ? 's' : ''}${note}`);
   } else {
     if (!images.length) images.push(makePlaceholder());
     select(Math.min(Math.max(current, 0), images.length - 1));
@@ -902,8 +939,8 @@ async function addFiles(files) {
 function select(i) {
   if (!images.length) { current = -1; renderTray(); return; }
   current = Math.max(0, Math.min(images.length - 1, i));
-  const src = images[current].src;
-  upload(src);
+  upload(images[current]);
+  syncAlphaUI();
   fitCanvas();
   updateResInfo();
   dirty = true;
@@ -1009,11 +1046,11 @@ async function exportIndex(i) {
   const im = images[i];
   const wasBypass = bypass;
   bypass = false;
-  if (i !== current) upload(im.src);
+  if (i !== current) upload(im);
   draw(im.src.width, im.src.height);
   const blob = await canvasBlob();
   bypass = wasBypass;
-  if (i !== current) upload(images[current].src);
+  if (i !== current) upload(images[current]);
   download(blob, `${im.name}_dreamrot.png`);
 }
 
@@ -1117,7 +1154,7 @@ async function exportGif() {
   };
 
   try {
-    const pb = new DreamrotGIF.PaletteBuilder(w * h * n);
+    const pb = new DreamrotGIF.PaletteBuilder(w * h * n, undefined, texAlpha);   // clear pixels → GIF transparency
     for (let i = 0; i < n; i++) {
       pb.add(frameAt(i));
       if (i % 3 === 0) await progress(Math.round((i / n) * 35), `finding colors, frame ${i + 1}/${n}`);
@@ -1134,7 +1171,8 @@ async function exportGif() {
     const size = bytes.length > 1048576 ? (bytes.length / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(bytes.length / 1024)) + ' KB';
     const still = enc.frames === 1 && n > 1 ? ' · nothing moves: turn on Boil, Glitch, Wave, Hue cycle… to animate it' : '';
     const looped = loopLength() && enc.frames > 1 ? ', seamless loop' : '';
-    status(`GIF saved ✔ ${w}×${h}, ${enc.frames} frame${enc.frames > 1 ? 's' : ''}, ${pal.size} colors, ${size}${looped}${still}`);
+    const clear = pal.transparent >= 0 ? ' + transparent' : '';
+    status(`GIF saved ✔ ${w}×${h}, ${enc.frames} frame${enc.frames > 1 ? 's' : ''}, ${pal.colorCount} colors${clear}, ${size}${looped}${still}`);
   } catch (err) {
     status(err.message === 'cancelled' ? 'GIF cancelled' : 'GIF failed: ' + err.message);
     if (err.message !== 'cancelled') console.error(err);
@@ -1186,6 +1224,27 @@ $('#btnSave').addEventListener('click', exportCurrent);
 $('#btnSaveAll').addEventListener('click', exportAll);
 $('#btnRecord').addEventListener('click', toggleRecord);
 $('#btnGif').addEventListener('click', exportGif);
+
+// transparent background: per image, only offered when the image has see-through pixels
+function syncAlphaUI() {
+  const im = images[current];
+  const chk = $('#chkAlpha');
+  chk.checked = texAlpha;
+  chk.disabled = !(im && im.hasAlpha);
+  chk.parentElement.classList.toggle('off', chk.disabled);
+  canvas.classList.toggle('alpha', texAlpha);   // checkerboard behind the preview
+}
+$('#chkAlpha').addEventListener('change', (e) => {
+  const im = images[current];
+  if (!im || !im.hasAlpha) return;
+  im.keepAlpha = e.target.checked;
+  texAlpha = im.keepAlpha;
+  syncAlphaUI();
+  dirty = true;
+  status(texAlpha
+    ? 'transparent background on: Save PNG / Save GIF keep it clear'
+    : 'transparent background off: clear areas are filled and colored by the effects');
+});
 $('#chkLoop').addEventListener('change', (e) => {
   dirty = true;
   status(e.target.checked
