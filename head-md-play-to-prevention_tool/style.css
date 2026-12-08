@@ -168,7 +168,28 @@ details.group > summary::-webkit-details-marker { display: none; }
 .row.colors {
   grid-template-columns: 104px 1fr;
 }
-.swatches { display: flex; gap: 4px; }
+.swatches { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+/* lo-fi palette swatch: hover shows a × to remove it */
+.sw { position: relative; display: inline-flex; }
+.sw[hidden] { display: none; }
+.sw .x {
+  position: absolute;
+  top: -5px; right: -5px;
+  width: 12px; height: 12px;
+  display: none; place-items: center;
+  font-size: 10px; line-height: 1;
+  cursor: pointer;
+  background: var(--face);
+  box-shadow: inset -1px -1px var(--dk), inset 1px 1px var(--hi);
+}
+.sw:hover .x { display: grid; }
+.sw.locked .x { display: none; }
+.sw.new { animation: swnew 1.2s ease-out; }
+@keyframes swnew { 0%, 40% { outline: 2px dotted var(--accent); outline-offset: 2px; } 100% { outline: 2px dotted transparent; outline-offset: 2px; } }
+.pal-btns { display: inline-flex; gap: 4px; }
+.pal-minus, .pal-plus { min-width: 22px; font-weight: bold; }
+.row.colors label { align-self: start; padding-top: 3px; }
+.btn:disabled { opacity: .45; cursor: default; }
 input[type=color] {
   width: 34px; height: 22px;
   padding: 0;

@@ -12,19 +12,24 @@ const $ = (s) => document.querySelector(s);
 const R = (id, label, min, max, step, value, hint = '') => ({ type: 'range', id, label, min, max, step, value, hint });
 const C = (id, label, value) => ({ type: 'color', id, label, value });
 const S = (id, label, options, value, hint = '') => ({ type: 'select', id, label, options, value, hint });
+const N = (id, label, min, max, value, hint = '') => ({ type: 'count', id, label, min, max, step: 1, value, hint });
+
+// lo-fi palette: 2–16 colors (+ / − in the panel); slots past the count are ignored
+const PAL_MAX = 16;
+const PAL_DEFAULTS = ['#311538', '#ff97d2', '#ffee00', '#a8f3fa',
+  '#5a2a6e', '#c2416b', '#ff7a59', '#ffc46b', '#7fd6a2', '#3c8dbc', '#1f2b5c', '#e8e1d0',
+  '#9b5de5', '#f15bb5', '#00bbf9', '#00f5d4'];
 
 const GROUPS = [
   // sticky: presets, Randomize, Mutate and Reset never touch this group
   { name: 'Lo-fi palette · stays on across presets', id: 'lofi', sticky: true, open: true, params: [
     S('palMode', 'Palette', [['Off', 0], ['4 colors · by brightness', 1], ['4 colors · nearest match', 2]], 1,
-      'By brightness: darkest areas → color 1 … brightest → color 4\nNearest match: each pixel takes the closest of the 4 colors'),
+      'By brightness: darkest areas → color 1 … brightest → the last color\nNearest match: each pixel takes the closest palette color'),
     R('pixelate', 'Pixel size', 0, 40, 1, 5, 'Low-res: size of one big pixel (0 = full resolution)'),
     R('palBias', 'Dark ↔ light', -0.5, 0.5, 0.01, 0, 'Push more of the image toward the dark or the light colors'),
     R('palDither', 'Dither', 0, 1, 0.01, 0, 'Checkerboard mixing between neighbouring palette colors (0 = flat)'),
-    C('p0', 'Color 1 (darkest)', '#311538'),
-    C('p1', 'Color 2', '#ff97d2'),
-    C('p2', 'Color 3', '#ffee00'),
-    C('p3', 'Color 4 (lightest)', '#a8f3fa'),
+    N('palCount', 'Colors', 2, PAL_MAX, 4, 'How many colors the palette has'),
+    ...PAL_DEFAULTS.map((c, k) => C('p' + k, `Color ${k + 1}`, c)),
   ]},
   { name: 'Distort', open: true, params: [
     R('curve', 'CRT curve', 0, 1, 0.01, 0, 'Barrel distortion like an old monitor'),
@@ -188,7 +193,9 @@ uniform vec3  uInkColor, uPaperColor;
 uniform float uPosterize, uDither, uDitherLevels, uDitherScale;
 uniform float uScanlines, uScanSize, uGrain, uVignette, uFlicker;
 uniform float uPalMode, uPalBias, uPalDither;
-uniform vec3  uP0, uP1, uP2, uP3;
+#define PAL_MAX 16
+uniform vec3  uPal[PAL_MAX];
+uniform float uPalCount;   // how many of uPal are used (2–16)
 
 float hash(vec2 p) {
   vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -466,20 +473,24 @@ void main() {
   alpha *= 1.0 - outside * uAlpha;
   col = clamp(col, 0.0, 1.0);
 
-  /* ---- palette lock: the final image uses ONLY these 4 colors ---- */
+  /* ---- palette lock: the final image uses ONLY the palette colors (2–16) ---- */
   if (uPalMode > 0.5) {
     float bd = (bayer8(floor(fc / cellPx)) - 0.5) * uPalDither;
     if (uPalMode < 1.5) {
-      float t = (lum(col) + uPalBias) * 4.0 + bd;
-      float i = clamp(floor(t), 0.0, 3.0);
-      col = i < 0.5 ? uP0 : (i < 1.5 ? uP1 : (i < 2.5 ? uP2 : uP3));
+      // by brightness: the brightness range is cut into equal bands, darkest band → color 1
+      float t = (lum(col) + uPalBias) * uPalCount + bd;
+      float i = clamp(floor(t), 0.0, uPalCount - 1.0);
+      for (int k = 0; k < PAL_MAX; k++) if (float(k) == i) col = uPal[k];
     } else {
+      // nearest match: the closest palette color
       vec3 c = col + uPalBias + bd * 0.5;
-      vec3 best = uP0;
-      float bdist = cdist(c, uP0);
-      float d = cdist(c, uP1); if (d < bdist) { bdist = d; best = uP1; }
-      d = cdist(c, uP2);       if (d < bdist) { bdist = d; best = uP2; }
-      d = cdist(c, uP3);       if (d < bdist) { best = uP3; }
+      vec3 best = uPal[0];
+      float bdist = cdist(c, uPal[0]);
+      for (int k = 1; k < PAL_MAX; k++) {
+        if (float(k) >= uPalCount) break;
+        float d = cdist(c, uPal[k]);
+        if (d < bdist) { bdist = d; best = uPal[k]; }
+      }
       col = best;
     }
     alpha = step(0.5, alpha);   // palette lock = only these colors + fully clear, no soft edges
@@ -561,6 +572,7 @@ const hexToRgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 2
 /* ---------------------------------------------------------------------
    DRAW
    --------------------------------------------------------------------- */
+const palData = new Float32Array(PAL_MAX * 3);
 function draw(w, h) {
   if (canvas.width !== w || canvas.height !== h) {
     canvas.width = w;
@@ -586,6 +598,8 @@ function draw(w, h) {
     if (p.type === 'color') gl.uniform3fv(l, hexToRgb(state[p.id]));
     else gl.uniform1f(l, +state[p.id]);
   }
+  for (let k = 0; k < PAL_MAX; k++) palData.set(hexToRgb(state['p' + k]), k * 3);
+  gl.uniform3fv(loc('uPal'), palData);
   gl.drawArrays(gl.TRIANGLES, 0, 6);
 }
 
@@ -646,7 +660,7 @@ function buildUI() {
 
     const colors = g.params.filter((p) => p.type === 'color');
     for (const p of g.params) {
-      if (p.type === 'color') continue;
+      if (p.type === 'color' || p.type === 'count') continue;   // drawn in the Colors row
       const row = document.createElement('div');
       row.className = 'row';
       const label = document.createElement('label');
@@ -679,17 +693,54 @@ function buildUI() {
       row.className = 'row colors';
       const label = document.createElement('label');
       label.textContent = 'Colors';
-      label.title = colors.map((c) => c.label).join(' → ') + '\nDouble-click to reset';
-      label.addEventListener('dblclick', () => colors.forEach((c) => setParam(c.id, c.value)));
+      label.title = colors.length > 4 ? 'Palette colors, darkest band first\nDouble-click to reset to the 4 default colors'
+        : colors.map((c) => c.label).join(' → ') + '\nDouble-click to reset';
+      label.addEventListener('dblclick', () => {
+        colors.forEach((c) => setParam(c.id, c.value));
+        if (g.id === 'lofi') setParam('palCount', BY_ID.palCount.value);
+      });
       const sw = document.createElement('div');
       sw.className = 'swatches';
-      for (const c of colors) {
+      colors.forEach((c, k) => {
         const input = document.createElement('input');
         input.type = 'color';
         input.title = c.label;
         input.addEventListener('input', () => setParam(c.id, input.value, true));
-        sw.appendChild(input);
         controls[c.id] = { input, p: c };
+        if (g.id !== 'lofi') { sw.appendChild(input); return; }
+        // lo-fi swatches: hover shows × to remove that color, right-click removes it too
+        const wrap = document.createElement('span');
+        wrap.className = 'sw';
+        const x = document.createElement('span');
+        x.className = 'x';
+        x.textContent = '×';
+        x.title = 'Remove this color';
+        x.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); removePaletteColor(k); });
+        input.title = `${c.label} · click to change, right-click to remove`;
+        input.addEventListener('contextmenu', (e) => { e.preventDefault(); removePaletteColor(k); });
+        wrap.append(input, x);
+        sw.appendChild(wrap);
+        controls[c.id].wrap = wrap;
+      });
+      if (g.id === 'lofi') {
+        controls.palCount = { p: BY_ID.palCount, label };
+        const minus = document.createElement('button');
+        minus.className = 'btn small pal-minus';
+        minus.textContent = '−';
+        minus.title = 'Remove the last color';
+        minus.addEventListener('click', () => removePaletteColor(state.palCount - 1));
+        const plus = document.createElement('button');
+        plus.className = 'btn small pal-plus';
+        plus.textContent = '+';
+        plus.title = 'Add a color: it goes between the two neighbouring colors that differ most,\nso the light → dark order stays; click it to pick your own color';
+        plus.addEventListener('click', addPaletteColor);
+        const btns = document.createElement('span');   // − + ⟳ stay together when the swatches wrap
+        btns.className = 'pal-btns';
+        btns.append(minus, plus);
+        sw.appendChild(btns);
+        controls.palCount.btns = btns;
+        controls.palCount.minus = minus;
+        controls.palCount.plus = plus;
       }
       if (g.name === 'Gradient map') {
         const b = document.createElement('button');
@@ -705,10 +756,13 @@ function buildUI() {
         b.textContent = '⟳';
         b.title = 'Rotate which color goes to shadows / mids / highlights';
         b.addEventListener('click', () => {
-          const [a, b1, c, d] = ['p0', 'p1', 'p2', 'p3'].map((id) => state[id]);
-          setParam('p0', d); setParam('p1', a); setParam('p2', b1); setParam('p3', c);
+          const n = state.palCount;
+          const cols = palColors();
+          cols.unshift(cols.pop());
+          cols.forEach((c, k) => setParam('p' + k, c));
+          status(`🎨 rotated ${n} colors`);
         });
-        sw.appendChild(b);
+        controls.palCount.btns.appendChild(b);
       }
       row.appendChild(label);
       row.appendChild(sw);
@@ -721,6 +775,7 @@ function buildUI() {
 function syncControl(id) {
   const c = controls[id];
   if (!c) return;
+  if (id === 'palCount') { syncPaletteCount(); return; }
   const v = state[id];
   c.input.value = v;
   if (c.output) c.output.textContent = c.p.type === 'range' ? fmt(c.p, v) : '';
@@ -728,6 +783,58 @@ function syncControl(id) {
   if (id === 'pixelate') updateResInfo();
 }
 const syncAll = () => ALL.forEach((p) => syncControl(p.id));
+
+/* ---- lo-fi palette size ---- */
+const palColors = () => Array.from({ length: state.palCount }, (_, k) => state['p' + k]);
+const hexRgb255 = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+const rgbHex = (c) => '#' + c.map((v) => Math.round(v).toString(16).padStart(2, '0')).join('');
+
+function syncPaletteCount() {
+  const n = state.palCount;
+  const c = controls.palCount;
+  c.label.textContent = `Colors · ${n}`;
+  c.minus.disabled = n <= BY_ID.palCount.min;
+  c.plus.disabled = n >= PAL_MAX;
+  for (let k = 0; k < PAL_MAX; k++) {
+    const w = controls['p' + k].wrap;
+    w.hidden = k >= n;
+    w.classList.toggle('locked', n <= BY_ID.palCount.min);   // no × when only 2 are left
+  }
+  const sel = controls.palMode.input;
+  sel.options[1].text = `${n} colors · by brightness`;
+  sel.options[2].text = `${n} colors · nearest match`;
+}
+
+function setPalette(cols) {
+  cols.forEach((c, k) => setParam('p' + k, c));
+  setParam('palCount', cols.length);
+}
+
+// new color halfway between the two neighbours that differ most, so the dark → light order holds
+function addPaletteColor() {
+  const cols = palColors();
+  if (cols.length >= PAL_MAX) { status(`the palette is full (${PAL_MAX} colors)`); return; }
+  const rgb = cols.map(hexRgb255);
+  let at = 0, best = -1;
+  for (let k = 0; k < rgb.length - 1; k++) {
+    const d = rgb[k].reduce((s, v, i) => s + [0.3, 0.59, 0.11][i] * (v - rgb[k + 1][i]) ** 2, 0);
+    if (d > best) { best = d; at = k; }
+  }
+  cols.splice(at + 1, 0, rgbHex(rgb[at].map((v, i) => (v + rgb[at + 1][i]) / 2)));
+  setPalette(cols);
+  const w = controls['p' + (at + 1)].wrap;
+  w.classList.remove('new'); void w.offsetWidth; w.classList.add('new');   // flash the new swatch
+  setTimeout(() => w.classList.remove('new'), 1300);
+  status(`🎨 added color ${at + 2}: ${cols.length} colors (click it to pick your own)`);
+}
+
+function removePaletteColor(k) {
+  const cols = palColors();
+  if (cols.length <= BY_ID.palCount.min) { status(`the palette needs at least ${BY_ID.palCount.min} colors`); return; }
+  cols.splice(k, 1);
+  setPalette(cols);
+  status(`🎨 removed color ${k + 1}: ${cols.length} colors`);
+}
 
 function setParam(id, v, fromUser = false) {
   state[id] = v;
