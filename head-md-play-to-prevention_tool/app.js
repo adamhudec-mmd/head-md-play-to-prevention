@@ -1,0 +1,1138 @@
+'use strict';
+/* =====================================================================
+   DREAMROT.EXE — drag & drop image corruptor
+   Everything runs in one WebGL fragment shader; sliders = uniforms.
+   ===================================================================== */
+
+const $ = (s) => document.querySelector(s);
+
+/* ---------------------------------------------------------------------
+   PARAMETERS  (id → uniform "u" + Id)
+   --------------------------------------------------------------------- */
+const R = (id, label, min, max, step, value, hint = '') => ({ type: 'range', id, label, min, max, step, value, hint });
+const C = (id, label, value) => ({ type: 'color', id, label, value });
+const S = (id, label, options, value, hint = '') => ({ type: 'select', id, label, options, value, hint });
+
+const GROUPS = [
+  // sticky: presets, Randomize, Mutate and Reset never touch this group
+  { name: 'Lo-fi palette · stays on across presets', id: 'lofi', sticky: true, open: true, params: [
+    S('palMode', 'Palette', [['Off', 0], ['4 colors · by brightness', 1], ['4 colors · nearest match', 2]], 1,
+      'By brightness: darkest areas → color 1 … brightest → color 4\nNearest match: each pixel takes the closest of the 4 colors'),
+    R('pixelate', 'Pixel size', 0, 40, 1, 5, 'Low-res: size of one big pixel (0 = full resolution)'),
+    R('palBias', 'Dark ↔ light', -0.5, 0.5, 0.01, 0, 'Push more of the image toward the dark or the light colors'),
+    R('palDither', 'Dither', 0, 1, 0.01, 0, 'Checkerboard mixing between neighbouring palette colors (0 = flat)'),
+    C('p0', 'Color 1 (darkest)', '#311538'),
+    C('p1', 'Color 2', '#ff97d2'),
+    C('p2', 'Color 3', '#ffee00'),
+    C('p3', 'Color 4 (lightest)', '#a8f3fa'),
+  ]},
+  { name: 'Distort', open: true, params: [
+    R('curve', 'CRT curve', 0, 1, 0.01, 0, 'Barrel distortion like an old monitor'),
+    R('waveAmp', 'Wave', 0, 1, 0.01, 0, 'Wobbly sine warp'),
+    R('waveFreq', 'Wave freq', 0.5, 20, 0.1, 3),
+    R('melt', 'Melt / drip', 0, 1, 0.01, 0, 'Columns of the image drip downward'),
+    R('swirl', 'Swirl', -12, 12, 0.1, 0, 'Twist around the center'),
+    R('boil', 'Clay boil', 0, 1, 0.01, 0, 'Stop-motion jitter, like hand-made animation re-drawn every frame'),
+    R('boilFps', 'Boil fps', 1, 24, 1, 8, 'How many times per second the boil re-rolls'),
+    R('glitch', 'Glitch', 0, 1, 0.01, 0, 'Torn rows, displaced blocks, VHS tracking'),
+    S('mirror', 'Symmetry', [['None', 0], ['Left → Right', 1], ['Top → Bottom', 2], ['Quad', 3]], 0, 'Uncanny mirrored symmetry'),
+    R('kaleido', 'Kaleidoscope', 0, 16, 1, 0, 'Number of kaleidoscope segments (0 = off)'),
+  ]},
+  { name: 'Signal', open: false, params: [
+    R('rgbShift', 'RGB split', 0, 20, 0.1, 0, 'Chromatic aberration'),
+    R('ghost', 'Ghost', 0, 1, 0.01, 0, 'Double vision'),
+    R('ghostOffset', 'Ghost offset', -1, 1, 0.01, 0.3),
+  ]},
+  { name: 'Color', open: true, params: [
+    R('brightness', 'Brightness', -0.5, 0.5, 0.01, 0),
+    R('contrast', 'Contrast', 0, 3, 0.01, 1),
+    R('saturation', 'Saturation', 0, 3, 0.01, 1),
+    R('hue', 'Hue shift', 0, 1, 0.01, 0),
+    R('hueSpeed', 'Hue cycle', 0, 1, 0.01, 0, 'Animated hue rotation'),
+    R('clay', 'Clay relief', 0, 2, 0.01, 0, 'Fake lit plasticine bumps (uses Line width)'),
+    R('invert', 'Invert', 0, 1, 0.01, 0),
+  ]},
+  { name: 'Gradient map', open: true, params: [
+    R('gradMix', 'Amount', 0, 1, 0.01, 0, 'Replace colors with the 4-color gradient by brightness'),
+    R('gradBands', 'Bands', 1, 12, 0.1, 1, 'Repeat the gradient → psychedelic contour bands'),
+    R('gradShift', 'Offset', 0, 2, 0.01, 0),
+    R('gradCycle', 'Cycle speed', 0, 1, 0.01, 0, 'Animated palette cycling'),
+    C('c0', 'Shadows', '#2a0845'),
+    C('c1', 'Low mids', '#ff4fd8'),
+    C('c2', 'High mids', '#fff04a'),
+    C('c3', 'Highlights', '#48ffe0'),
+  ]},
+  { name: 'Ink & Paper', open: false, params: [
+    R('ink', 'Ink lines', 0, 1, 0.01, 0, 'Edge-detected outlines'),
+    R('inkThresh', 'Line threshold', 0.02, 1, 0.01, 0.3, 'Lower = more lines'),
+    R('inkWidth', 'Line width', 0.5, 6, 0.1, 1.5),
+    R('inkFill', 'Paper fill', 0, 1, 0.01, 0, 'Wash the image out to the paper color (line-art only at 1)'),
+    R('threshold', 'Threshold', 0, 1, 0.01, 0, 'Hard 2-tone: ink color / paper color'),
+    R('threshLevel', 'Thresh level', 0, 1, 0.01, 0.5),
+    C('inkColor', 'Ink', '#000000'),
+    C('paperColor', 'Paper', '#ffffff'),
+  ]},
+  { name: 'Crunch', open: false, params: [
+    R('posterize', 'Posterize', 0, 16, 1, 0, 'Levels per channel (0 = off)'),
+    R('dither', 'Dither', 0, 1, 0.01, 0, 'Ordered Bayer dithering, 90s style'),
+    R('ditherLevels', 'Colors / ch.', 2, 8, 1, 4, '6 = the old 216-color web-safe palette'),
+    R('ditherScale', 'Dither size', 1, 8, 1, 2),
+  ]},
+  { name: 'Screen', open: false, params: [
+    R('scanlines', 'Scanlines', 0, 1, 0.01, 0),
+    R('scanSize', 'Scanline size', 1, 12, 0.1, 3),
+    R('grain', 'Grain', 0, 1, 0.01, 0),
+    R('vignette', 'Vignette', 0, 1.5, 0.01, 0),
+    R('flicker', 'Flicker', 0, 1, 0.01, 0),
+  ]},
+];
+
+const ALL = GROUPS.flatMap((g) => g.params);
+const BY_ID = Object.fromEntries(ALL.map((p) => [p.id, p]));
+const DEFAULTS = Object.fromEntries(ALL.map((p) => [p.id, p.value]));
+const uName = (id) => 'u' + id[0].toUpperCase() + id.slice(1);
+const STICKY = new Set(GROUPS.filter((g) => g.sticky).flatMap((g) => g.params.map((p) => p.id)));
+const pickSticky = (obj) => Object.fromEntries([...STICKY].map((id) => [id, obj[id]]));
+
+/* ---------------------------------------------------------------------
+   PRESETS
+   --------------------------------------------------------------------- */
+const PRESETS = {
+  'Clean slate': {},
+  // no relief, no glow, no vignette — just a slightly punchier image for the palette lock to bite into
+  'Flat 4-color': { contrast: 1.15 },
+  'Hylics: Clay Fever': {
+    saturation: 2.2, contrast: 1.3, clay: 0.7, inkWidth: 2, gradMix: 0.85, gradBands: 2, gradCycle: 0.08,
+    posterize: 6, boil: 0.5, boilFps: 8, grain: 0.12, vignette: 0.35,
+    c0: '#2a0845', c1: '#ff4fd8', c2: '#fff04a', c3: '#48ffe0',
+  },
+  'Hylics: Flesh Sunset': {
+    saturation: 1.8, contrast: 1.2, clay: 1.0, inkWidth: 2.5, gradMix: 0.9, gradBands: 3, posterize: 5,
+    waveAmp: 0.15, waveFreq: 2, boil: 0.35, boilFps: 6, vignette: 0.3,
+    c0: '#3b0a2a', c1: '#e8456b', c2: '#ffb36b', c3: '#b6ff7a',
+  },
+  'OMORI: White Space': {
+    saturation: 0, ink: 1, inkThresh: 0.22, inkWidth: 1.4, inkFill: 1,
+    inkColor: '#000000', paperColor: '#ffffff', boil: 0.25, boilFps: 6, grain: 0.08,
+  },
+  'OMORI: Black Space': {
+    saturation: 0, contrast: 1.3, ink: 1, inkThresh: 0.2, inkWidth: 1.6, inkFill: 0.9,
+    inkColor: '#ffffff', paperColor: '#000000', boil: 0.45, boilFps: 5, grain: 0.25,
+    vignette: 0.7, flicker: 0.15, ghost: 0.25, ghostOffset: 0.15,
+  },
+  'OMORI: Headspace': {
+    saturation: 0.8, brightness: 0.06, gradMix: 0.55, posterize: 6, ink: 0.85, inkThresh: 0.3, inkWidth: 1.3,
+    inkColor: '#2a2340', boil: 0.2, boilFps: 6, grain: 0.12,
+    c0: '#5a4a8a', c1: '#8fc3e6', c2: '#f6bcd5', c3: '#fff7dc',
+  },
+  'OMORI: Red Hands': {
+    saturation: 0, contrast: 1.8, threshold: 1, threshLevel: 0.45, ink: 1, inkThresh: 0.25, inkWidth: 2,
+    inkColor: '#000000', paperColor: '#b30000', melt: 0.3, boil: 0.6, boilFps: 10,
+    grain: 0.3, flicker: 0.25, vignette: 0.9,
+  },
+  'Hypnospace: Zone 99': {
+    dither: 1, ditherLevels: 4, ditherScale: 2, saturation: 1.4, contrast: 1.1,
+    scanlines: 0.35, scanSize: 3, curve: 0.18, rgbShift: 1.5, vignette: 0.4, grain: 0.05,
+  },
+  'Hypnospace: Web-safe': {
+    dither: 1, ditherLevels: 6, ditherScale: 1, saturation: 1.6, rgbShift: 0.8,
+  },
+  'Hypnospace: Malware': {
+    dither: 1, ditherLevels: 2, ditherScale: 2, glitch: 0.45, rgbShift: 5, gradMix: 0.6, gradBands: 2,
+    scanlines: 0.3, flicker: 0.2, curve: 0.1,
+    c0: '#000080', c1: '#ff00ff', c2: '#00ffff', c3: '#ffff00',
+  },
+  'Something Is Wrong': {
+    mirror: 1, melt: 0.45, ghost: 0.45, ghostOffset: 0.2, saturation: 0.35, contrast: 1.5, rgbShift: 2,
+    grain: 0.3, vignette: 1, flicker: 0.3, boil: 0.7, boilFps: 12, gradMix: 0.45,
+    c0: '#000000', c1: '#3a0000', c2: '#8a1a1a', c3: '#d8d0b0',
+  },
+  'Dream Rot': {
+    swirl: 3, melt: 0.6, waveAmp: 0.4, hueSpeed: 0.3, gradMix: 0.75, gradBands: 4, gradCycle: 0.2,
+    saturation: 1.6, posterize: 8, vignette: 0.5,
+    c0: '#10002b', c1: '#7b2cbf', c2: '#ff70a6', c3: '#e9ff70',
+  },
+  'Mirror Cult': {
+    kaleido: 6, contrast: 1.4, saturation: 1.3, gradMix: 0.5, gradBands: 2, clay: 0.5, inkWidth: 2,
+    boil: 0.3, vignette: 0.9, grain: 0.15,
+  },
+};
+
+/* ---------------------------------------------------------------------
+   SHADERS
+   --------------------------------------------------------------------- */
+const VERT = `
+attribute vec2 aPos;
+varying vec2 vUv;
+void main() {
+  vUv = aPos * 0.5 + 0.5;
+  gl_Position = vec4(aPos, 0.0, 1.0);
+}`;
+
+const FRAG = `
+precision highp float;
+varying vec2 vUv;
+uniform sampler2D uTex;
+uniform vec2  uRes;
+uniform float uUnit, uTime, uStepTime, uSeed, uBypass;
+
+uniform float uPixelate, uCurve, uWaveAmp, uWaveFreq, uMelt, uSwirl, uBoil, uGlitch, uMirror, uKaleido;
+uniform float uRgbShift, uGhost, uGhostOffset;
+uniform float uBrightness, uContrast, uSaturation, uHue, uHueSpeed, uClay, uInvert;
+uniform float uGradMix, uGradBands, uGradShift, uGradCycle;
+uniform vec3  uC0, uC1, uC2, uC3;
+uniform float uInk, uInkThresh, uInkWidth, uInkFill, uThreshold, uThreshLevel;
+uniform vec3  uInkColor, uPaperColor;
+uniform float uPosterize, uDither, uDitherLevels, uDitherScale;
+uniform float uScanlines, uScanSize, uGrain, uVignette, uFlicker;
+uniform float uPalMode, uPalBias, uPalDither;
+uniform vec3  uP0, uP1, uP2, uP3;
+
+float hash(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+float noise(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
+             mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+float lum(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+
+vec3 rgb2hsv(vec3 c) {
+  vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+  vec4 p = mix(vec4(c.bg, K.wz), vec4(c.gb, K.xy), step(c.b, c.g));
+  vec4 q = mix(vec4(p.xyw, c.r), vec4(c.r, p.yzx), step(p.x, c.r));
+  float d = q.x - min(q.w, q.y);
+  float e = 1.0e-10;
+  return vec3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
+}
+vec3 hsv2rgb(vec3 c) {
+  vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+  vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+  return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+}
+
+float bayer2(vec2 a) { a = floor(a); return fract(a.x / 2.0 + a.y * a.y * 0.75); }
+float bayer4(vec2 a) { return bayer2(0.5 * a) * 0.25 + bayer2(a); }
+float bayer8(vec2 a) { return bayer4(0.5 * a) * 0.25 + bayer2(a); }
+
+vec3 grad4(float t) {
+  t = clamp(t, 0.0, 1.0) * 3.0;
+  if (t < 1.0) return mix(uC0, uC1, t);
+  if (t < 2.0) return mix(uC1, uC2, t - 1.0);
+  return mix(uC2, uC3, t - 2.0);
+}
+
+float lumAt(vec2 uv) { return lum(texture2D(uTex, uv).rgb); }
+
+// box-filtered sample: a big pixel shows the average of its area, not one random speck
+vec3 samp(vec2 uv, vec2 box) {
+  if (box.x == 0.0) return texture2D(uTex, uv).rgb;
+  vec3 s = vec3(0.0);
+  for (int y = -1; y <= 1; y++)
+    for (int x = -1; x <= 1; x++)
+      s += texture2D(uTex, uv + vec2(float(x), float(y)) * box * 0.33).rgb;
+  return s / 9.0;
+}
+
+float cdist(vec3 a, vec3 b) { vec3 d = a - b; return dot(d * d, vec3(0.3, 0.59, 0.11)); }
+
+void main() {
+  if (uBypass > 0.5) { gl_FragColor = vec4(texture2D(uTex, vUv).rgb, 1.0); return; }
+  float aspect = uRes.x / uRes.y;
+
+  /* ---- low-res grid: the whole frame is snapped to big pixels ---- */
+  float cellPx = uPixelate > 0.5 ? max(1.0, floor(uPixelate * uUnit + 0.5)) : 1.0;
+  vec2 fc  = (floor(gl_FragCoord.xy / cellPx) + 0.5) * cellPx;   // center of this big pixel
+  vec2 suv = fc / uRes;
+  vec2 box = cellPx > 1.5 ? vec2(cellPx) / uRes : vec2(0.0);
+  vec2 uv  = suv;
+
+  /* ---- CRT barrel ---- */
+  vec2 cc = uv * 2.0 - 1.0;
+  cc *= 1.0 + uCurve * 0.35 * dot(cc, cc);
+  float outside = step(1.0, max(abs(cc.x), abs(cc.y)));
+  uv = cc * 0.5 + 0.5;
+
+  /* ---- symmetry ---- */
+  if (uMirror > 0.5 && uMirror < 1.5)      uv.x = 0.5 - abs(uv.x - 0.5);
+  else if (uMirror > 1.5 && uMirror < 2.5) uv.y = 0.5 + abs(uv.y - 0.5);
+  else if (uMirror > 2.5)                  uv = vec2(0.5 - abs(uv.x - 0.5), 0.5 + abs(uv.y - 0.5));
+
+  /* ---- kaleidoscope ---- */
+  if (uKaleido > 0.5) {
+    vec2 p = (uv - 0.5) * vec2(aspect, 1.0);
+    float r = length(p);
+    float a = atan(p.y, p.x);
+    float seg = 6.2831853 / uKaleido;
+    a = mod(a, seg);
+    a = abs(a - seg * 0.5);
+    uv = r * vec2(cos(a), sin(a)) / vec2(aspect, 1.0) + 0.5;
+  }
+
+  /* ---- swirl ---- */
+  if (abs(uSwirl) > 0.001) {
+    vec2 p = (uv - 0.5) * vec2(aspect, 1.0);
+    float r = length(p);
+    float k = max(0.0, 1.0 - r / 0.75);
+    float ang = uSwirl * k * k;
+    float s = sin(ang), c = cos(ang);
+    p = mat2(c, -s, s, c) * p;
+    uv = p / vec2(aspect, 1.0) + 0.5;
+  }
+
+  /* ---- wave ---- */
+  uv.x += uWaveAmp * 0.04 * sin(uv.y * uWaveFreq * 6.2831 + uTime * 1.7);
+  uv.y += uWaveAmp * 0.025 * sin(uv.x * uWaveFreq * 4.1 + uTime * 1.1);
+
+  /* ---- melt: pull pixels from above so things drip down ---- */
+  if (uMelt > 0.0) {
+    float drip = pow(noise(vec2(uv.x * 30.0 + uSeed * 7.0, uTime * 0.15)), 2.5)
+               + 0.35 * noise(vec2(uv.x * 140.0 + uSeed * 3.0, 3.0));
+    uv.y += uMelt * drip * 0.35 * (1.2 - uv.y);
+  }
+
+  /* ---- clay boil: stepped noise displacement ---- */
+  if (uBoil > 0.0) {
+    vec2 q = uv * vec2(aspect, 1.0) * 6.0;
+    vec2 b  = vec2(noise(q + uStepTime * 31.7 + uSeed * 11.0),
+                   noise(q + vec2(17.3, 9.1) - uStepTime * 23.3)) - 0.5;
+    vec2 b2 = vec2(noise(q * 5.0 + uStepTime * 51.1),
+                   noise(q * 5.0 + vec2(3.7, 1.9) - uStepTime * 47.9)) - 0.5;
+    uv += b * uBoil * 0.025 + b2 * uBoil * 0.006;
+  }
+
+  /* ---- glitch ---- */
+  if (uGlitch > 0.0) {
+    float gt = floor(uTime * 12.0) + uSeed * 100.0;
+    float rows = floor(mix(10.0, 60.0, hash(vec2(gt, 1.0))));
+    float row = floor(uv.y * rows);
+    if (hash(vec2(row, gt)) < uGlitch * 0.45)
+      uv.x += (hash(vec2(row, gt + 5.0)) - 0.5) * 0.25 * uGlitch;
+    vec2 blk = floor(uv * vec2(10.0, 14.0));
+    if (hash(blk + gt * 0.37) < uGlitch * 0.12)
+      uv += (vec2(hash(blk + gt + 1.3), hash(blk + gt + 2.7)) - 0.5) * 0.2;
+    float band = fract(uTime * 0.13 + uSeed);
+    uv.x += uGlitch * 0.03 * smoothstep(0.04, 0.0, abs(uv.y - band)) * sin(uv.y * 400.0 + uTime * 30.0);
+  }
+
+  /* ---- sample with RGB split ---- */
+  vec3 col;
+  if (uRgbShift > 0.0) {
+    vec2 sh = vec2(uRgbShift * uUnit / uRes.x, uRgbShift * uUnit * 0.3 / uRes.y);
+    col = vec3(samp(uv + sh, box).r, samp(uv, box).g, samp(uv - sh, box).b);
+  } else {
+    col = samp(uv, box);
+  }
+
+  /* ---- ghost / double vision ---- */
+  if (uGhost > 0.0) {
+    vec2 go = vec2(uGhostOffset * 0.06, -uGhostOffset * 0.03) + 0.004 * vec2(sin(uTime * 1.3), cos(uTime * 1.1));
+    col = mix(col, samp(uv + go, box), uGhost * 0.5);
+  }
+
+  /* ---- sobel (ink lines + clay relief) ---- */
+  vec2 grad = vec2(0.0);
+  float edge = 0.0;
+  if (uInk > 0.0 || uClay > 0.0) {
+    vec2 px = vec2(max(uInkWidth * uUnit, cellPx)) / uRes;
+    float tl = lumAt(uv + px * vec2(-1.0,  1.0));
+    float t  = lumAt(uv + px * vec2( 0.0,  1.0));
+    float tr = lumAt(uv + px * vec2( 1.0,  1.0));
+    float l  = lumAt(uv + px * vec2(-1.0,  0.0));
+    float r  = lumAt(uv + px * vec2( 1.0,  0.0));
+    float bl = lumAt(uv + px * vec2(-1.0, -1.0));
+    float b  = lumAt(uv + px * vec2( 0.0, -1.0));
+    float br = lumAt(uv + px * vec2( 1.0, -1.0));
+    float gx = -tl - 2.0 * l - bl + tr + 2.0 * r + br;
+    float gy =  tl + 2.0 * t + tr - bl - 2.0 * b - br;
+    grad = vec2(gx, gy);
+    edge = length(grad);
+  }
+
+  /* ---- basic color ---- */
+  col += uBrightness;
+  col = (col - 0.5) * uContrast + 0.5;
+  col = mix(vec3(lum(col)), col, uSaturation);
+  col = clamp(col, 0.0, 1.0);
+  if (uHue > 0.0 || uHueSpeed > 0.0) {
+    vec3 h = rgb2hsv(col);
+    h.x = fract(h.x + uHue + uTime * uHueSpeed * 0.2);
+    col = hsv2rgb(h);
+  }
+
+  /* ---- clay relief (lit from top-left) ---- */
+  if (uClay > 0.0) {
+    float light = dot(grad, vec2(-0.7071, 0.7071));
+    col *= 1.0 + light * uClay * 0.8;
+    col += pow(max(light, 0.0), 3.0) * uClay * 0.4;
+    col = clamp(col, 0.0, 1.0);
+  }
+
+  /* ---- gradient map ---- */
+  if (uGradMix > 0.0) {
+    float tt = lum(col) * uGradBands + uGradShift + uTime * uGradCycle * 0.3;
+    tt = 1.0 - abs(1.0 - mod(tt, 2.0));   // ping-pong so bands don't seam
+    col = mix(col, grad4(tt), uGradMix);
+  }
+
+  /* ---- posterize ---- */
+  if (uPosterize >= 2.0) {
+    float n = uPosterize - 1.0;
+    col = floor(clamp(col, 0.0, 1.0) * n + 0.5) / n;
+  }
+
+  /* ---- threshold to ink/paper ---- */
+  if (uThreshold > 0.0) {
+    float bw = step(uThreshLevel, lum(col));
+    col = mix(col, mix(uInkColor, uPaperColor, bw), uThreshold);
+  }
+
+  /* ---- paper fill + ink lines ---- */
+  col = mix(col, uPaperColor, uInkFill);
+  if (uInk > 0.0) {
+    float line = smoothstep(uInkThresh, uInkThresh * 1.4 + 0.05, edge);
+    col = mix(col, uInkColor, line * uInk);
+  }
+
+  /* ---- ordered dither ---- */
+  if (uDither > 0.0) {
+    vec2 dp = floor(fc / max(cellPx, uDitherScale * uUnit));
+    float bb = bayer8(dp) - 0.5;
+    float n = uDitherLevels - 1.0;
+    vec3 q = clamp(floor(clamp(col, 0.0, 1.0) * n + 0.5 + bb) / n, 0.0, 1.0);
+    col = mix(col, q, uDither);
+  }
+
+  /* ---- invert ---- */
+  col = mix(col, 1.0 - col, uInvert);
+
+  /* ---- screen ---- */
+  if (uScanlines > 0.0) {
+    float s = 0.5 + 0.5 * cos(fc.y / (uScanSize * uUnit) * 6.2831);
+    col *= 1.0 - uScanlines * 0.6 * s;
+    float roll = fract(suv.y - uTime * 0.07);
+    col += uScanlines * 0.08 * smoothstep(0.9, 1.0, roll);
+  }
+  col += (hash(fc + fract(uTime * 7.13) * 517.0) - 0.5) * uGrain * 0.5;
+  col *= 1.0 - uFlicker * 0.35 * hash(vec2(floor(uTime * 18.0), uSeed * 10.0));
+  col *= 1.0 - uVignette * smoothstep(0.25, 0.85, length(suv - 0.5) * 1.2);
+  col = mix(col, vec3(0.0), outside);
+  col = clamp(col, 0.0, 1.0);
+
+  /* ---- palette lock: the final image uses ONLY these 4 colors ---- */
+  if (uPalMode > 0.5) {
+    float bd = (bayer8(floor(fc / cellPx)) - 0.5) * uPalDither;
+    if (uPalMode < 1.5) {
+      float t = (lum(col) + uPalBias) * 4.0 + bd;
+      float i = clamp(floor(t), 0.0, 3.0);
+      col = i < 0.5 ? uP0 : (i < 1.5 ? uP1 : (i < 2.5 ? uP2 : uP3));
+    } else {
+      vec3 c = col + uPalBias + bd * 0.5;
+      vec3 best = uP0;
+      float bdist = cdist(c, uP0);
+      float d = cdist(c, uP1); if (d < bdist) { bdist = d; best = uP1; }
+      d = cdist(c, uP2);       if (d < bdist) { bdist = d; best = uP2; }
+      d = cdist(c, uP3);       if (d < bdist) { best = uP3; }
+      col = best;
+    }
+  }
+
+  gl_FragColor = vec4(col, 1.0);
+}`;
+
+/* ---------------------------------------------------------------------
+   WEBGL SETUP
+   --------------------------------------------------------------------- */
+const canvas = $('#gl');
+const stage = $('#stage');
+const gl = canvas.getContext('webgl', { preserveDrawingBuffer: true, antialias: false, premultipliedAlpha: false });
+if (!gl) {
+  document.body.innerHTML = '<h1 style="color:#fff;padding:40px">WebGL is not available in this browser :(</h1>';
+  throw new Error('no webgl');
+}
+
+function compile(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, compile(gl.VERTEX_SHADER, VERT));
+gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, FRAG));
+gl.linkProgram(prog);
+if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+gl.useProgram(prog);
+
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]), gl.STATIC_DRAW);
+const aPos = gl.getAttribLocation(prog, 'aPos');
+gl.enableVertexAttribArray(aPos);
+gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+const locCache = {};
+const loc = (name) => (name in locCache ? locCache[name] : (locCache[name] = gl.getUniformLocation(prog, name)));
+
+const tex = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, tex);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+gl.uniform1i(loc('uTex'), 0);
+
+const MAX_SRC = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), 4096);
+
+function upload(src) {
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+}
+
+/* ---------------------------------------------------------------------
+   STATE
+   --------------------------------------------------------------------- */
+let state = { ...DEFAULTS };
+let images = [];          // { name, src: canvas, thumb: dataURL, placeholder? }
+let current = -1;
+let time = 0;
+let animate = true;
+let seed = Math.random();
+let bypass = false;
+let dirty = true;
+let busy = false;         // true while exporting (pauses preview drawing)
+let activePreset = 'Clean slate';
+
+const hexToRgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255);
+
+/* ---------------------------------------------------------------------
+   DRAW
+   --------------------------------------------------------------------- */
+function draw(w, h) {
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+    fitCanvas();
+  }
+  gl.viewport(0, 0, w, h);
+  gl.uniform2f(loc('uRes'), w, h);
+  gl.uniform1f(loc('uUnit'), Math.max(w, h) / 1000);
+  gl.uniform1f(loc('uTime'), time);
+  const fps = state.boilFps;
+  gl.uniform1f(loc('uStepTime'), Math.floor(time * fps) / fps);
+  gl.uniform1f(loc('uSeed'), seed);
+  gl.uniform1f(loc('uBypass'), bypass ? 1 : 0);
+  for (const p of ALL) {
+    const l = loc(uName(p.id));
+    if (!l) continue;
+    if (p.type === 'color') gl.uniform3fv(l, hexToRgb(state[p.id]));
+    else gl.uniform1f(l, +state[p.id]);
+  }
+  gl.drawArrays(gl.TRIANGLES, 0, 6);
+}
+
+function previewSize(src) {
+  const max = +$('#previewRes').value || Infinity;
+  const s = Math.min(1, max / Math.max(src.width, src.height));
+  return [Math.max(1, Math.round(src.width * s)), Math.max(1, Math.round(src.height * s))];
+}
+
+function fitCanvas() {
+  if (!images[current]) return;
+  const src = images[current].src;
+  const r = stage.getBoundingClientRect();
+  const pad = 16;
+  const s = Math.min((r.width - pad) / src.width, (r.height - pad) / src.height);
+  canvas.style.width = Math.max(1, Math.floor(src.width * s)) + 'px';
+  canvas.style.height = Math.max(1, Math.floor(src.height * s)) + 'px';
+}
+new ResizeObserver(fitCanvas).observe(stage);
+
+let last = performance.now();
+let frames = 0, fpsT = 0;
+function frame(now) {
+  const dt = Math.min(0.1, (now - last) / 1000);
+  last = now;
+  if (animate) { time += dt; dirty = true; }
+  if (dirty && !busy && images[current]) {
+    const [w, h] = previewSize(images[current].src);
+    draw(w, h);
+    dirty = false;
+    frames++;
+  }
+  fpsT += dt;
+  if (fpsT > 0.5) {
+    $('#fpsInfo').textContent = Math.round(frames / fpsT) + ' fps';
+    frames = 0; fpsT = 0;
+  }
+  requestAnimationFrame(frame);
+}
+
+/* ---------------------------------------------------------------------
+   UI: build slider groups
+   --------------------------------------------------------------------- */
+const controls = {};   // id → { input, output, label }
+
+function fmt(p, v) {
+  if (p.step >= 1) return String(Math.round(v));
+  return (+v).toFixed(p.step < 0.1 ? 2 : 1);
+}
+
+function buildUI() {
+  const panel = $('#panel');
+  for (const g of GROUPS) {
+    const det = document.createElement('details');
+    det.className = 'group';
+    det.open = g.open;
+    det.innerHTML = `<summary>${g.name}</summary>`;
+
+    const colors = g.params.filter((p) => p.type === 'color');
+    for (const p of g.params) {
+      if (p.type === 'color') continue;
+      const row = document.createElement('div');
+      row.className = 'row';
+      const label = document.createElement('label');
+      label.textContent = p.label;
+      label.title = (p.hint ? p.hint + '\n' : '') + 'Double-click to reset';
+      label.addEventListener('dblclick', () => setParam(p.id, p.value));
+      row.appendChild(label);
+
+      let input;
+      const output = document.createElement('output');
+      if (p.type === 'range') {
+        input = document.createElement('input');
+        input.type = 'range';
+        input.min = p.min; input.max = p.max; input.step = p.step;
+        input.addEventListener('input', () => setParam(p.id, +input.value, true));
+        input.addEventListener('dblclick', () => setParam(p.id, p.value));
+      } else {
+        input = document.createElement('select');
+        for (const [name, val] of p.options) input.add(new Option(name, val));
+        input.addEventListener('change', () => setParam(p.id, +input.value, true));
+      }
+      row.appendChild(input);
+      row.appendChild(output);
+      det.appendChild(row);
+      controls[p.id] = { input, output, label, p };
+    }
+
+    if (colors.length) {
+      const row = document.createElement('div');
+      row.className = 'row colors';
+      const label = document.createElement('label');
+      label.textContent = 'Colors';
+      label.title = colors.map((c) => c.label).join(' → ') + '\nDouble-click to reset';
+      label.addEventListener('dblclick', () => colors.forEach((c) => setParam(c.id, c.value)));
+      const sw = document.createElement('div');
+      sw.className = 'swatches';
+      for (const c of colors) {
+        const input = document.createElement('input');
+        input.type = 'color';
+        input.title = c.label;
+        input.addEventListener('input', () => setParam(c.id, input.value, true));
+        sw.appendChild(input);
+        controls[c.id] = { input, p: c };
+      }
+      if (g.name === 'Gradient map') {
+        const b = document.createElement('button');
+        b.className = 'btn small';
+        b.textContent = '🎲';
+        b.title = 'Random palette';
+        b.addEventListener('click', () => { applyValues({ ...state, ...randomPalette() }); });
+        sw.appendChild(b);
+      }
+      if (g.id === 'lofi') {
+        const b = document.createElement('button');
+        b.className = 'btn small';
+        b.textContent = '⟳';
+        b.title = 'Rotate which color goes to shadows / mids / highlights';
+        b.addEventListener('click', () => {
+          const [a, b1, c, d] = ['p0', 'p1', 'p2', 'p3'].map((id) => state[id]);
+          setParam('p0', d); setParam('p1', a); setParam('p2', b1); setParam('p3', c);
+        });
+        sw.appendChild(b);
+      }
+      row.appendChild(label);
+      row.appendChild(sw);
+      det.appendChild(row);
+    }
+    panel.appendChild(det);
+  }
+}
+
+function syncControl(id) {
+  const c = controls[id];
+  if (!c) return;
+  const v = state[id];
+  c.input.value = v;
+  if (c.output) c.output.textContent = c.p.type === 'range' ? fmt(c.p, v) : '';
+  if (c.label) c.label.classList.toggle('changed', v !== c.p.value);
+  if (id === 'pixelate') updateResInfo();
+}
+const syncAll = () => ALL.forEach((p) => syncControl(p.id));
+
+function setParam(id, v, fromUser = false) {
+  state[id] = v;
+  syncControl(id);
+  if (fromUser && !STICKY.has(id)) markPreset(null);
+  dirty = true;
+}
+
+// presets/randomize/reset replace everything except the sticky lo-fi palette group
+function applyValues(values, presetName = null) {
+  state = { ...DEFAULTS, ...values, ...pickSticky(state) };
+  syncAll();
+  markPreset(presetName);
+  dirty = true;
+}
+
+/* ---------------------------------------------------------------------
+   PRESETS (built-in + localStorage)
+   --------------------------------------------------------------------- */
+const LS_KEY = 'dreamrot.presets';
+const loadCustom = () => { try { return JSON.parse(localStorage.getItem(LS_KEY)) || {}; } catch { return {}; } };
+const saveCustom = (obj) => localStorage.setItem(LS_KEY, JSON.stringify(obj));
+
+function renderPresets() {
+  const box = $('#presets');
+  box.innerHTML = '';
+  const add = (name, values, custom) => {
+    const b = document.createElement('button');
+    b.className = 'btn' + (name === activePreset ? ' active' : '');
+    b.textContent = name;
+    b.dataset.name = name;
+    b.addEventListener('click', () => applyValues(values, name));
+    if (custom) {
+      const x = document.createElement('span');
+      x.className = 'del';
+      x.textContent = '×';
+      x.title = 'Delete preset';
+      x.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const all = loadCustom();
+        delete all[name];
+        saveCustom(all);
+        renderPresets();
+      });
+      b.appendChild(x);
+    }
+    box.appendChild(b);
+  };
+  for (const [n, v] of Object.entries(PRESETS)) add(n, v, false);
+  for (const [n, v] of Object.entries(loadCustom())) add(n, v, true);
+}
+
+function markPreset(name) {
+  activePreset = name;
+  document.querySelectorAll('#presets .btn').forEach((b) => b.classList.toggle('active', b.dataset.name === name));
+}
+
+$('#btnSavePreset').addEventListener('click', () => {
+  const name = prompt('Name this preset:', 'my nightmare');
+  if (!name) return;
+  const diff = {};
+  for (const p of ALL) if (!STICKY.has(p.id) && state[p.id] !== p.value) diff[p.id] = state[p.id];
+  const all = loadCustom();
+  all[name] = diff;
+  saveCustom(all);
+  activePreset = name;
+  renderPresets();
+  status(`Saved preset "${name}"`);
+});
+
+/* ---------------------------------------------------------------------
+   RANDOMIZE / MUTATE
+   --------------------------------------------------------------------- */
+function hslHex(h, s, l) {
+  h = ((h % 1) + 1) % 1;
+  const f = (n) => {
+    const k = (n + h * 12) % 12;
+    const a = s * Math.min(l, 1 - l);
+    const c = l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+    return Math.round(c * 255).toString(16).padStart(2, '0');
+  };
+  return '#' + f(0) + f(8) + f(4);
+}
+
+function randomPalette() {
+  const h = Math.random();
+  const spread = 0.15 + Math.random() * 0.35;
+  return {
+    c0: hslHex(h, 0.5 + Math.random() * 0.4, 0.05 + Math.random() * 0.1),
+    c1: hslHex(h + spread, 0.8 + Math.random() * 0.2, 0.4 + Math.random() * 0.2),
+    c2: hslHex(h + spread * 2, 0.85 + Math.random() * 0.15, 0.55 + Math.random() * 0.15),
+    c3: hslHex(h + spread * 3, 0.7 + Math.random() * 0.3, 0.75 + Math.random() * 0.2),
+  };
+}
+
+const snap = (p, v) => {
+  v = Math.min(p.max, Math.max(p.min, v));
+  return +(Math.round(v / p.step) * p.step).toFixed(4);
+};
+
+// Params that wreck everything when randomized too often get lower odds
+const RANDOM_ODDS = { invert: 0.08, kaleido: 0.1, mirror: 0.15, threshold: 0.12, inkFill: 0.15, swirl: 0.15, brightness: 0.2 };
+
+function randomize() {
+  const v = { ...DEFAULTS };
+  for (const p of ALL) {
+    if (p.type === 'color' || STICKY.has(p.id)) continue;
+    const odds = RANDOM_ODDS[p.id] ?? 0.35;
+    if (Math.random() > odds) continue;
+    if (p.type === 'select') {
+      v[p.id] = p.options[1 + Math.floor(Math.random() * (p.options.length - 1))][1];
+    } else {
+      v[p.id] = snap(p, p.min + (p.max - p.min) * Math.pow(Math.random(), 1.6));
+    }
+  }
+  if (Math.random() < 0.6) v.gradMix = snap(BY_ID.gradMix, 0.4 + Math.random() * 0.6);
+  Object.assign(v, randomPalette());
+  if (Math.random() < 0.3) {
+    const dark = Math.random() < 0.5;
+    v.inkColor = dark ? '#ffffff' : '#000000';
+    v.paperColor = dark ? '#000000' : hslHex(Math.random(), 0.3, 0.92);
+  }
+  seed = Math.random();
+  applyValues(v);
+  status('🎲 randomized');
+}
+
+function mutate() {
+  const v = { ...state };
+  for (const p of ALL) {
+    if (p.type !== 'range' || STICKY.has(p.id)) continue;
+    const touched = v[p.id] !== p.value;
+    if (!touched && Math.random() > 0.12) continue;
+    v[p.id] = snap(p, v[p.id] + (Math.random() - 0.5) * (p.max - p.min) * 0.18);
+  }
+  applyValues(v);
+  status('🧬 mutated');
+}
+
+/* ---------------------------------------------------------------------
+   IMAGES
+   --------------------------------------------------------------------- */
+function loadImage(url) {
+  return new Promise((res, rej) => {
+    const i = new Image();
+    i.onload = () => res(i);
+    i.onerror = rej;
+    i.src = url;
+  });
+}
+
+function makeSource(drawable, w, h) {
+  const s = Math.min(1, MAX_SRC / Math.max(w, h));
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(w * s));
+  c.height = Math.max(1, Math.round(h * s));
+  const x = c.getContext('2d');
+  x.fillStyle = '#000';
+  x.fillRect(0, 0, c.width, c.height);
+  x.drawImage(drawable, 0, 0, c.width, c.height);
+  return c;
+}
+
+function makeThumb(src) {
+  const t = document.createElement('canvas');
+  t.height = 68;
+  t.width = Math.max(1, Math.round((src.width / src.height) * 68));
+  t.getContext('2d').drawImage(src, 0, 0, t.width, t.height);
+  return t.toDataURL('image/jpeg', 0.8);
+}
+
+async function addFiles(files) {
+  const list = [...files].filter((f) => f.type.startsWith('image/'));
+  if (!list.length) { status('no images in that drop'); return; }
+  // drop the placeholder once real images arrive
+  images = images.filter((im) => !im.placeholder);
+  let added = 0;
+  for (const f of list) {
+    const url = URL.createObjectURL(f);
+    try {
+      const img = await loadImage(url);
+      const src = makeSource(img, img.naturalWidth, img.naturalHeight);
+      images.push({ name: (f.name || 'pasted').replace(/\.[^.]+$/, ''), src, thumb: makeThumb(src) });
+      added++;
+    } catch {
+      status(`could not read ${f.name}`);
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+  if (added) {
+    select(images.length - added);
+    status(`fed ${added} image${added > 1 ? 's' : ''}`);
+  } else {
+    if (!images.length) images.push(makePlaceholder());
+    select(Math.min(Math.max(current, 0), images.length - 1));
+  }
+}
+
+function select(i) {
+  if (!images.length) { current = -1; renderTray(); return; }
+  current = Math.max(0, Math.min(images.length - 1, i));
+  const src = images[current].src;
+  upload(src);
+  fitCanvas();
+  updateResInfo();
+  dirty = true;
+  renderTray();
+}
+
+function updateResInfo() {
+  const im = images[current];
+  if (!im) return;
+  const { width: w, height: h } = im.src;
+  const px = state.pixelate;
+  // crisp block edges when scaling the preview on screen
+  canvas.style.imageRendering = px > 0.5 ? 'pixelated' : 'auto';
+  if (px < 0.5) { $('#resInfo').textContent = `${w}×${h}`; return; }
+  const cell = Math.max(1, Math.round(px * Math.max(w, h) / 1000));
+  $('#resInfo').textContent = `${w}×${h} → ${Math.ceil(w / cell)}×${Math.ceil(h / cell)} big px`;
+}
+
+function removeImage(i) {
+  images.splice(i, 1);
+  if (!images.length) {
+    images.push(makePlaceholder());
+    select(0);
+    return;
+  }
+  select(i <= current ? current - 1 : current);
+}
+
+function renderTray() {
+  const tray = $('#tray');
+  tray.innerHTML = '';
+  images.forEach((im, i) => {
+    const d = document.createElement('div');
+    d.className = 'thumb' + (i === current ? ' active' : '');
+    d.title = im.name;
+    d.innerHTML = `<img src="${im.thumb}" alt=""><span class="x" title="Remove">×</span>`;
+    d.addEventListener('click', () => select(i));
+    d.querySelector('.x').addEventListener('click', (e) => { e.stopPropagation(); removeImage(i); });
+    tray.appendChild(d);
+  });
+  if (images.length === 1 && images[0].placeholder) {
+    const e = document.createElement('div');
+    e.className = 'empty';
+    e.textContent = '← test image. drag & drop / paste / open your own pictures — as many as you want.';
+    tray.appendChild(e);
+  }
+}
+
+function makePlaceholder() {
+  const c = document.createElement('canvas');
+  c.width = 1200; c.height = 800;
+  const x = c.getContext('2d');
+  // sky
+  const g = x.createLinearGradient(0, 0, 0, 520);
+  g.addColorStop(0, '#1b2a6b'); g.addColorStop(0.6, '#f7a6c4'); g.addColorStop(1, '#ffe9a8');
+  x.fillStyle = g; x.fillRect(0, 0, 1200, 520);
+  // sun
+  x.fillStyle = '#fff4c2';
+  x.beginPath(); x.arc(880, 250, 120, 0, Math.PI * 2); x.fill();
+  // checker floor
+  for (let r = 0; r < 12; r++) {
+    const y0 = 520 + r * r * 2.2, y1 = 520 + (r + 1) * (r + 1) * 2.2;
+    for (let k = 0; k < 24; k++) {
+      x.fillStyle = (r + k) % 2 ? '#2b1a3a' : '#e8dcc8';
+      x.fillRect(k * 50, y0, 50, y1 - y0 + 1);
+    }
+  }
+  // figure
+  x.fillStyle = '#3a2a4a';
+  x.beginPath(); x.moveTo(330, 760); x.lineTo(420, 520); x.lineTo(510, 760); x.fill();
+  x.fillStyle = '#f2e6d8';
+  x.beginPath(); x.arc(420, 420, 110, 0, Math.PI * 2); x.fill();
+  x.fillStyle = '#000';
+  x.beginPath(); x.ellipse(380, 405, 16, 26, 0, 0, Math.PI * 2); x.fill();
+  x.beginPath(); x.ellipse(460, 405, 16, 26, 0, 0, Math.PI * 2); x.fill();
+  x.lineWidth = 5; x.strokeStyle = '#000';
+  x.beginPath(); x.moveTo(395, 480); x.lineTo(445, 480); x.stroke();
+  // text
+  x.font = 'bold 54px monospace';
+  x.textAlign = 'center';
+  x.lineWidth = 8; x.strokeStyle = '#000'; x.fillStyle = '#fff';
+  x.strokeText('DROP IMAGES ANYWHERE', 600, 110);
+  x.fillText('DROP IMAGES ANYWHERE', 600, 110);
+  return { name: 'test', src: c, thumb: makeThumb(c), placeholder: true };
+}
+
+/* ---------------------------------------------------------------------
+   EXPORT / RECORD
+   --------------------------------------------------------------------- */
+function download(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+
+const canvasBlob = () => new Promise((res) => canvas.toBlob(res, 'image/png'));
+
+async function exportIndex(i) {
+  const im = images[i];
+  const wasBypass = bypass;
+  bypass = false;
+  if (i !== current) upload(im.src);
+  draw(im.src.width, im.src.height);
+  const blob = await canvasBlob();
+  bypass = wasBypass;
+  if (i !== current) upload(images[current].src);
+  download(blob, `${im.name}_dreamrot.png`);
+}
+
+async function exportCurrent() {
+  if (busy || !images[current]) return;
+  busy = true;
+  status('rendering full resolution…');
+  try { await exportIndex(current); status('saved ✔'); }
+  finally { busy = false; dirty = true; }
+}
+
+async function exportAll() {
+  if (busy) return;
+  const idx = images.map((im, i) => (im.placeholder ? -1 : i)).filter((i) => i >= 0);
+  if (!idx.length) { status('no images loaded yet'); return; }
+  busy = true;
+  try {
+    for (let k = 0; k < idx.length; k++) {
+      status(`rendering ${k + 1}/${idx.length}…`);
+      await exportIndex(idx[k]);
+      await new Promise((r) => setTimeout(r, 250)); // let the browser breathe between downloads
+    }
+    status(`saved ${idx.length} images ✔`);
+  } finally { busy = false; dirty = true; }
+}
+
+let recorder = null;
+function toggleRecord() {
+  if (recorder) { recorder.stop(); return; }
+  if (!canvas.captureStream || !window.MediaRecorder) { status('recording is not supported in this browser'); return; }
+  const mime = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm', 'video/mp4']
+    .find((m) => MediaRecorder.isTypeSupported(m));
+  if (!mime) { status('no supported video format'); return; }
+  const secs = +$('#recSecs').value;
+  const stream = canvas.captureStream(30);
+  const chunks = [];
+  recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 10e6 });
+  recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+  const wasAnim = animate;
+  setAnimate(true);
+  const btn = $('#btnRecord');
+  btn.classList.add('rec');
+  btn.textContent = '⏹ Stop';
+  const timer = setTimeout(() => recorder && recorder.stop(), secs * 1000);
+  recorder.onstop = () => {
+    clearTimeout(timer);
+    const ext = mime.includes('mp4') ? 'mp4' : 'webm';
+    download(new Blob(chunks, { type: mime }), `${images[current]?.name || 'dreamrot'}_dreamrot.${ext}`);
+    recorder = null;
+    setAnimate(wasAnim);
+    btn.classList.remove('rec');
+    btn.textContent = '⏺ Record';
+    status('video saved ✔');
+  };
+  recorder.start();
+  status(`recording ${secs}s…`);
+}
+
+/* ---------------------------------------------------------------------
+   MISC UI
+   --------------------------------------------------------------------- */
+let statusTimer;
+function status(msg) {
+  $('#status').textContent = msg;
+  clearTimeout(statusTimer);
+  statusTimer = setTimeout(() => {
+    $('#status').textContent = 'Drop images anywhere. Space = original, R = randomize, M = mutate, ←/→ = switch image.';
+  }, 4000);
+}
+
+function setAnimate(on) {
+  animate = on;
+  $('#chkAnimate').checked = on;
+  dirty = true;
+}
+
+function setBypass(on) {
+  bypass = on;
+  $('#compareTag').classList.toggle('show', on);
+  $('#btnCompare').classList.toggle('on', on);
+  dirty = true;
+}
+
+$('#btnOpen').addEventListener('click', () => $('#fileInput').click());
+$('#fileInput').addEventListener('change', (e) => { addFiles(e.target.files); e.target.value = ''; });
+$('#btnRandom').addEventListener('click', randomize);
+$('#btnMutate').addEventListener('click', mutate);
+$('#btnReseed').addEventListener('click', () => { seed = Math.random(); dirty = true; status('🌀 new seed'); });
+$('#btnReset').addEventListener('click', () => applyValues({}, 'Clean slate'));
+$('#chkAnimate').addEventListener('change', (e) => setAnimate(e.target.checked));
+$('#btnSave').addEventListener('click', exportCurrent);
+$('#btnSaveAll').addEventListener('click', exportAll);
+$('#btnRecord').addEventListener('click', toggleRecord);
+$('#previewRes').addEventListener('change', () => { dirty = true; });
+
+const cmp = $('#btnCompare');
+cmp.addEventListener('pointerdown', () => setBypass(true));
+['pointerup', 'pointerleave', 'pointercancel'].forEach((ev) => cmp.addEventListener(ev, () => setBypass(false)));
+
+const typing = (e) => e.target.matches('input[type=text], textarea, select');
+window.addEventListener('keydown', (e) => {
+  if (typing(e) || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.code === 'Space') { e.preventDefault(); if (!e.repeat) setBypass(true); return; }
+  if (e.target.matches('input[type=range]') && (e.key.startsWith('Arrow'))) return;
+  switch (e.key.toLowerCase()) {
+    case 'r': randomize(); break;
+    case 'm': mutate(); break;
+    case 'a': setAnimate(!animate); break;
+    case 's': exportCurrent(); break;
+    case 'arrowleft': select(current - 1); break;
+    case 'arrowright': select(current + 1); break;
+  }
+});
+window.addEventListener('keyup', (e) => { if (e.code === 'Space') setBypass(false); });
+window.addEventListener('blur', () => setBypass(false));
+
+// drag & drop anywhere
+const overlay = $('#dropOverlay');
+let dragDepth = 0;
+window.addEventListener('dragenter', (e) => { e.preventDefault(); dragDepth++; overlay.classList.add('show'); });
+window.addEventListener('dragleave', () => { if (--dragDepth <= 0) { dragDepth = 0; overlay.classList.remove('show'); } });
+window.addEventListener('dragover', (e) => e.preventDefault());
+window.addEventListener('drop', (e) => {
+  e.preventDefault();
+  dragDepth = 0;
+  overlay.classList.remove('show');
+  if (e.dataTransfer?.files?.length) addFiles(e.dataTransfer.files);
+});
+
+// paste from clipboard
+window.addEventListener('paste', (e) => {
+  const files = [...(e.clipboardData?.items || [])]
+    .filter((it) => it.kind === 'file')
+    .map((it) => it.getAsFile())
+    .filter(Boolean);
+  if (files.length) addFiles(files);
+});
+
+/* ---------------------------------------------------------------------
+   GO
+   --------------------------------------------------------------------- */
+buildUI();
+renderPresets();
+images.push(makePlaceholder());
+select(0);
+applyValues(PRESETS['Flat 4-color'], 'Flat 4-color');
+requestAnimationFrame(frame);
