@@ -507,6 +507,7 @@ let bypass = false;
 let dirty = true;
 let busy = false;         // true while exporting (pauses preview drawing)
 let activePreset = 'Clean slate';
+let uiMode = 'image';     // 'image' (corruptor) or 'type' (type lab, see type.js)
 
 const hexToRgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255);
 
@@ -559,7 +560,7 @@ function frame(now) {
   const dt = Math.min(0.1, (now - last) / 1000);
   last = now;
   if (animate) { time += dt; dirty = true; }
-  if (dirty && !busy && images[current]) {
+  if (dirty && !busy && images[current] && uiMode === 'image') {
     const [w, h] = previewSize(images[current].src);
     draw(w, h);
     dirty = false;
@@ -1051,12 +1052,13 @@ function toggleRecord() {
    MISC UI
    --------------------------------------------------------------------- */
 let statusTimer;
+const idleHint = () => (uiMode === 'type'
+  ? 'Type in the box. Drop a .ttf / .otf / .woff to use your own font. Hold Space (outside the text) = original font.'
+  : 'Drop images anywhere. Space = original, R = randomize, M = mutate, ←/→ = switch image.');
 function status(msg) {
   $('#status').textContent = msg;
   clearTimeout(statusTimer);
-  statusTimer = setTimeout(() => {
-    $('#status').textContent = 'Drop images anywhere. Space = original, R = randomize, M = mutate, ←/→ = switch image.';
-  }, 4000);
+  statusTimer = setTimeout(() => { $('#status').textContent = idleHint(); }, 4000);
 }
 
 function setAnimate(on) {
@@ -1091,6 +1093,11 @@ cmp.addEventListener('pointerdown', () => setBypass(true));
 const typing = (e) => e.target.matches('input[type=text], textarea, select');
 window.addEventListener('keydown', (e) => {
   if (typing(e) || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (uiMode === 'type') {
+    // type lab: only Space (hold = show the original font)
+    if (e.code === 'Space') { e.preventDefault(); if (!e.repeat && window.typeCompare) window.typeCompare(true); }
+    return;
+  }
   if (e.code === 'Space') { e.preventDefault(); if (!e.repeat) setBypass(true); return; }
   if (e.target.matches('input[type=range]') && (e.key.startsWith('Arrow'))) return;
   switch (e.key.toLowerCase()) {
@@ -1102,8 +1109,19 @@ window.addEventListener('keydown', (e) => {
     case 'arrowright': select(current + 1); break;
   }
 });
-window.addEventListener('keyup', (e) => { if (e.code === 'Space') setBypass(false); });
-window.addEventListener('blur', () => setBypass(false));
+const releaseCompare = () => { setBypass(false); if (window.typeCompare) window.typeCompare(false); };
+window.addEventListener('keyup', (e) => { if (e.code === 'Space') releaseCompare(); });
+window.addEventListener('blur', releaseCompare);
+
+// fonts go to the type lab, everything else to the image corruptor
+const FONT_FILE = /\.(ttf|otf|woff2?)$/i;
+function routeFiles(files) {
+  const list = [...files];
+  const fonts = list.filter((f) => FONT_FILE.test(f.name));
+  const rest = list.filter((f) => !FONT_FILE.test(f.name));
+  if (fonts.length && window.typeLoadFile) window.typeLoadFile(fonts[0]);
+  if (rest.length || !fonts.length) addFiles(rest);
+}
 
 // drag & drop anywhere
 const overlay = $('#dropOverlay');
@@ -1115,7 +1133,7 @@ window.addEventListener('drop', (e) => {
   e.preventDefault();
   dragDepth = 0;
   overlay.classList.remove('show');
-  if (e.dataTransfer?.files?.length) addFiles(e.dataTransfer.files);
+  if (e.dataTransfer?.files?.length) routeFiles(e.dataTransfer.files);
 });
 
 // paste from clipboard
@@ -1124,7 +1142,7 @@ window.addEventListener('paste', (e) => {
     .filter((it) => it.kind === 'file')
     .map((it) => it.getAsFile())
     .filter(Boolean);
-  if (files.length) addFiles(files);
+  if (files.length) routeFiles(files);
 });
 
 /* ---------------------------------------------------------------------
