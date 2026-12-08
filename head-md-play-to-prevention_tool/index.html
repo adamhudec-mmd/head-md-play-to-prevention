@@ -35,10 +35,25 @@
         <button class="btn" id="btnSave" title="Save current image at full resolution [S]">💾 Save PNG</button>
         <button class="btn" id="btnSaveAll" title="Save every loaded image with current settings">💾 Save all</button>
         <button class="btn" id="btnRecord" title="Record the animated preview as video">⏺ Record</button>
-        <select id="recSecs" title="Recording length">
+        <button class="btn" id="btnGif" title="Save the animation as a looping GIF [G]&#10;Length = the seconds menu, then size and frames per second&#10;Click again to cancel">🎞 Save GIF</button>
+        <select id="recSecs" title="Length of the video / GIF">
+          <option value="2">2s</option>
           <option value="3">3s</option>
           <option value="5" selected>5s</option>
           <option value="10">10s</option>
+        </select>
+        <select id="gifSize" title="GIF size (longest side)">
+          <option value="320">320px</option>
+          <option value="480">480px</option>
+          <option value="640" selected>640px</option>
+          <option value="800">800px</option>
+          <option value="1080">1080px</option>
+        </select>
+        <select id="gifFps" title="GIF frames per second">
+          <option value="10">10 fps</option>
+          <option value="15" selected>15 fps</option>
+          <option value="20">20 fps</option>
+          <option value="25">25 fps</option>
         </select>
         <span class="sep"></span>
         <label title="Preview resolution (exports are always full resolution)">Preview
@@ -107,6 +122,7 @@
 
   <script src="lib/opentype.min.js"></script>
   <script src="fonts/bangers.js"></script>
+  <script src="gif.js"></script>
   <script src="app.js"></script>
   <script src="ttf.js"></script>
   <script src="type.js"></script>

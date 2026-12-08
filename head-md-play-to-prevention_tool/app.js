@@ -1019,6 +1019,7 @@ async function exportAll() {
 let recorder = null;
 function toggleRecord() {
   if (recorder) { recorder.stop(); return; }
+  if (gifJob) return;
   if (!canvas.captureStream || !window.MediaRecorder) { status('recording is not supported in this browser'); return; }
   const mime = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm', 'video/mp4']
     .find((m) => MediaRecorder.isTypeSupported(m));
@@ -1049,12 +1050,81 @@ function toggleRecord() {
 }
 
 /* ---------------------------------------------------------------------
+   GIF: step the effect clock frame by frame (exact GIF timing, not real
+   time), find the colors in a first pass, encode in a second pass.
+   --------------------------------------------------------------------- */
+let gifJob = null;
+async function exportGif() {
+  if (gifJob) { gifJob.cancel = true; return; }           // second click = cancel
+  if (busy || recorder || !images[current]) return;
+  const im = images[current];
+  const secs = +$('#recSecs').value;
+  const fps = +$('#gifFps').value;
+  const s = Math.min(1, +$('#gifSize').value / Math.max(im.src.width, im.src.height));
+  const w = Math.max(1, Math.round(im.src.width * s));
+  const h = Math.max(1, Math.round(im.src.height * s));
+  const delay = Math.round(100 / fps);                      // GIF delays are in 1/100 s
+  const n = Math.max(1, Math.round((secs * 100) / delay));
+
+  const job = (gifJob = { cancel: false });
+  const btn = $('#btnGif');
+  btn.classList.add('rec');
+  busy = true;
+  const t0 = time, wasBypass = bypass;
+  bypass = false;
+  const px = new Uint8Array(w * h * 4);
+  const frameAt = (i) => {
+    time = t0 + (i * delay) / 100;
+    draw(w, h);
+    gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    return px;
+  };
+  const progress = async (pct, what) => {
+    btn.textContent = `⏹ GIF ${pct}%`;
+    status(`GIF ${w}×${h}: ${what}… (click the button again to cancel)`);
+    await new Promise((r) => setTimeout(r, 0));
+    if (job.cancel) throw new Error('cancelled');
+  };
+
+  try {
+    const pb = new DreamrotGIF.PaletteBuilder(w * h * n);
+    for (let i = 0; i < n; i++) {
+      pb.add(frameAt(i));
+      if (i % 3 === 0) await progress(Math.round((i / n) * 35), `finding colors, frame ${i + 1}/${n}`);
+    }
+    const pal = pb.finish(256);
+    const enc = new DreamrotGIF.Encoder(w, h, pal);
+    const idx = new Uint8Array(w * h);
+    for (let i = 0; i < n; i++) {
+      enc.addFrame(DreamrotGIF.indexFrame(frameAt(i), w, h, pal, true, idx), delay);
+      if (i % 2 === 0) await progress(35 + Math.round((i / n) * 65), `encoding frame ${i + 1}/${n}`);
+    }
+    const bytes = enc.finish();
+    download(new Blob([bytes], { type: 'image/gif' }), `${im.name}_dreamrot.gif`);
+    const size = bytes.length > 1048576 ? (bytes.length / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(bytes.length / 1024)) + ' KB';
+    const still = enc.frames === 1 && n > 1 ? ' · nothing moves: turn on Boil, Glitch, Wave, Hue cycle… to animate it' : '';
+    status(`GIF saved ✔ ${w}×${h}, ${enc.frames} frame${enc.frames > 1 ? 's' : ''}, ${pal.size} colors, ${size}${still}`);
+  } catch (err) {
+    status(err.message === 'cancelled' ? 'GIF cancelled' : 'GIF failed: ' + err.message);
+    if (err.message !== 'cancelled') console.error(err);
+  } finally {
+    time = t0;
+    bypass = wasBypass;
+    busy = false;
+    dirty = true;
+    gifJob = null;
+    btn.classList.remove('rec');
+    btn.textContent = '🎞 Save GIF';
+  }
+}
+
+/* ---------------------------------------------------------------------
    MISC UI
    --------------------------------------------------------------------- */
 let statusTimer;
 const idleHint = () => (uiMode === 'type'
   ? 'Type in the box. Drop a .ttf / .otf / .woff to use your own font. Hold Space (outside the text) = original font.'
-  : 'Drop images anywhere. Space = original, R = randomize, M = mutate, ←/→ = switch image.');
+  : 'Drop images anywhere. Space = original, R = randomize, M = mutate, G = save GIF, ←/→ = switch image.');
 function status(msg) {
   $('#status').textContent = msg;
   clearTimeout(statusTimer);
@@ -1084,6 +1154,7 @@ $('#chkAnimate').addEventListener('change', (e) => setAnimate(e.target.checked))
 $('#btnSave').addEventListener('click', exportCurrent);
 $('#btnSaveAll').addEventListener('click', exportAll);
 $('#btnRecord').addEventListener('click', toggleRecord);
+$('#btnGif').addEventListener('click', exportGif);
 $('#previewRes').addEventListener('change', () => { dirty = true; });
 
 const cmp = $('#btnCompare');
@@ -1105,6 +1176,7 @@ window.addEventListener('keydown', (e) => {
     case 'm': mutate(); break;
     case 'a': setAnimate(!animate); break;
     case 's': exportCurrent(); break;
+    case 'g': exportGif(); break;
     case 'arrowleft': select(current - 1); break;
     case 'arrowright': select(current + 1); break;
   }
