@@ -185,6 +185,18 @@ details.group > summary::-webkit-details-marker { display: none; }
 .sw:hover .x { display: grid; }
 .sw.locked .x { display: none; }
 .sw.new { animation: swnew 1.2s ease-out; }
+/* drag a swatch onto another to swap them */
+.sw { touch-action: none; }
+.sw.dragging { opacity: .3; }
+.sw.drop { outline: 2px dotted var(--accent); outline-offset: 2px; }
+.sw-ghost {
+  position: fixed; z-index: 1000;
+  width: 34px; height: 22px;
+  pointer-events: none;
+  transform: translate(-50%, -50%) rotate(-6deg);
+  box-shadow: 0 0 0 1px #000, 3px 3px 0 rgba(0, 0, 0, .35);
+}
+body.sw-dragging, body.sw-dragging * { cursor: grabbing !important; user-select: none; }
 @keyframes swnew { 0%, 40% { outline: 2px dotted var(--accent); outline-offset: 2px; } 100% { outline: 2px dotted transparent; outline-offset: 2px; } }
 .pal-btns { display: inline-flex; gap: 4px; }
 .pal-minus, .pal-plus { min-width: 22px; font-weight: bold; }

@@ -716,8 +716,10 @@ function buildUI() {
         x.textContent = '×';
         x.title = 'Remove this color';
         x.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); removePaletteColor(k); });
-        input.title = `${c.label} · click to change, right-click to remove`;
+        input.title = `${c.label} · click to change, drag onto another color to swap them, right-click to remove`;
         input.addEventListener('contextmenu', (e) => { e.preventDefault(); removePaletteColor(k); });
+        wrap.dataset.k = k;
+        wrap.addEventListener('pointerdown', (e) => startSwatchDrag(e, k));
         wrap.append(input, x);
         sw.appendChild(wrap);
         controls[c.id].wrap = wrap;
@@ -824,11 +826,75 @@ function addPaletteColor() {
   }
   cols.splice(at + 1, 0, rgbHex(rgb[at].map((v, i) => (v + rgb[at + 1][i]) / 2)));
   setPalette(cols);
-  const w = controls['p' + (at + 1)].wrap;
-  w.classList.remove('new'); void w.offsetWidth; w.classList.add('new');   // flash the new swatch
-  setTimeout(() => w.classList.remove('new'), 1300);
+  flashSwatch(at + 1);
   status(`🎨 added color ${at + 2}: ${cols.length} colors (click it to pick your own)`);
 }
+
+function flashSwatch(k) {
+  const w = controls['p' + k].wrap;
+  w.classList.remove('new'); void w.offsetWidth; w.classList.add('new');
+  clearTimeout(w.flashT);
+  w.flashT = setTimeout(() => w.classList.remove('new'), 1300);
+}
+
+function swapPaletteColors(a, b) {
+  const ca = state['p' + a], cb = state['p' + b];
+  setParam('p' + a, cb, true);
+  setParam('p' + b, ca, true);
+  flashSwatch(a); flashSwatch(b);
+  status(`🎨 swapped colors ${a + 1} ↔ ${b + 1}` + (state.palMode === 2 ? ' (with nearest match the order does not change the image)' : ''));
+}
+
+/* ---- drag a lo-fi swatch onto another one to swap the two colors ---- */
+let swDrag = null;        // { k, x, y, id, on, ghost, over } while the pointer is down on a swatch
+let swJustDropped = false;
+
+function startSwatchDrag(e, k) {
+  if (e.button !== 0 || e.target.classList.contains('x')) return;
+  swDrag = { k, x: e.clientX, y: e.clientY, id: e.pointerId, on: false, ghost: null, over: null };
+}
+
+window.addEventListener('pointermove', (e) => {
+  const d = swDrag;
+  if (!d || e.pointerId !== d.id) return;
+  if (!d.on) {
+    if (Math.hypot(e.clientX - d.x, e.clientY - d.y) < 5) return;   // a click, not a drag (yet)
+    d.on = true;
+    d.ghost = document.createElement('div');
+    d.ghost.className = 'sw-ghost';
+    d.ghost.style.background = state['p' + d.k];
+    document.body.appendChild(d.ghost);
+    controls['p' + d.k].wrap.classList.add('dragging');
+    document.body.classList.add('sw-dragging');
+    window.getSelection()?.removeAllRanges();
+  }
+  d.ghost.style.left = e.clientX + 'px';
+  d.ghost.style.top = e.clientY + 'px';
+  const el = document.elementFromPoint(e.clientX, e.clientY)?.closest('.sw');
+  const over = el && !el.hidden && +el.dataset.k !== d.k ? el : null;
+  if (over !== d.over) {
+    d.over?.classList.remove('drop');
+    over?.classList.add('drop');
+    d.over = over;
+  }
+});
+
+function endSwatchDrag(e, drop) {
+  const d = swDrag;
+  if (!d || e.pointerId !== d.id) return;
+  swDrag = null;
+  if (!d.on) return;
+  d.ghost.remove();
+  controls['p' + d.k].wrap.classList.remove('dragging');
+  document.body.classList.remove('sw-dragging');
+  d.over?.classList.remove('drop');
+  swJustDropped = true;   // swallow the click that follows, so the color picker does not open
+  setTimeout(() => { swJustDropped = false; }, 0);
+  if (drop && d.over) swapPaletteColors(d.k, +d.over.dataset.k);
+}
+window.addEventListener('pointerup', (e) => endSwatchDrag(e, true));
+window.addEventListener('pointercancel', (e) => endSwatchDrag(e, false));
+window.addEventListener('click', (e) => { if (swJustDropped) { e.preventDefault(); e.stopPropagation(); } }, true);
 
 function removePaletteColor(k) {
   const cols = palColors();
