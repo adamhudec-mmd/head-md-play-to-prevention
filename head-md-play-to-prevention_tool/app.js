@@ -175,6 +175,7 @@ varying vec2 vUv;
 uniform sampler2D uTex;
 uniform vec2  uRes;
 uniform float uUnit, uTime, uStepTime, uSeed, uBypass;
+uniform float uLoop;   // seamless loop length in seconds (0 = off); uTime then runs 0 → uLoop and wraps
 
 uniform float uPixelate, uCurve, uWaveAmp, uWaveFreq, uMelt, uSwirl, uBoil, uGlitch, uMirror, uKaleido;
 uniform float uRgbShift, uGhost, uGhostOffset;
@@ -200,6 +201,25 @@ float noise(vec2 p) {
              mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
 }
 float lum(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+
+// How far (in turns) something moving at 'rate' turns/second has gone. In a seamless loop it
+// is nudged to a whole number of turns per loop, so the last frame flows into the first;
+// motions too slow for a full turn sway back and forth at their normal speed instead of
+// being sped up. Without a loop this is just time × rate.
+float turns(float rate) {
+  if (uLoop <= 0.0) return uTime * rate;
+  float c = floor(abs(rate) * uLoop + 0.5);
+  if (c >= 1.0) return uTime * sign(rate) * c / uLoop;
+  return rate * uLoop / 6.2831853 * sin(6.2831853 * uTime / uLoop);
+}
+float ph(float radPerSec) { return 6.2831853 * turns(radPerSec / 6.2831853); }
+
+// melt noise drifts through time; in a loop the end is blended back into the start
+float meltNoise(float x) {
+  if (uLoop <= 0.0) return noise(vec2(x, uTime * 0.15));
+  float p = uTime / uLoop;
+  return mix(noise(vec2(x, uTime * 0.15)), noise(vec2(x, (uTime - uLoop) * 0.15)), p);
+}
 
 vec3 rgb2hsv(vec3 c) {
   vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
@@ -285,12 +305,12 @@ void main() {
   }
 
   /* ---- wave ---- */
-  uv.x += uWaveAmp * 0.04 * sin(uv.y * uWaveFreq * 6.2831 + uTime * 1.7);
-  uv.y += uWaveAmp * 0.025 * sin(uv.x * uWaveFreq * 4.1 + uTime * 1.1);
+  uv.x += uWaveAmp * 0.04 * sin(uv.y * uWaveFreq * 6.2831 + ph(1.7));
+  uv.y += uWaveAmp * 0.025 * sin(uv.x * uWaveFreq * 4.1 + ph(1.1));
 
   /* ---- melt: pull pixels from above so things drip down ---- */
   if (uMelt > 0.0) {
-    float drip = pow(noise(vec2(uv.x * 30.0 + uSeed * 7.0, uTime * 0.15)), 2.5)
+    float drip = pow(meltNoise(uv.x * 30.0 + uSeed * 7.0), 2.5)
                + 0.35 * noise(vec2(uv.x * 140.0 + uSeed * 3.0, 3.0));
     uv.y += uMelt * drip * 0.35 * (1.2 - uv.y);
   }
@@ -315,8 +335,8 @@ void main() {
     vec2 blk = floor(uv * vec2(10.0, 14.0));
     if (hash(blk + gt * 0.37) < uGlitch * 0.12)
       uv += (vec2(hash(blk + gt + 1.3), hash(blk + gt + 2.7)) - 0.5) * 0.2;
-    float band = fract(uTime * 0.13 + uSeed);
-    uv.x += uGlitch * 0.03 * smoothstep(0.04, 0.0, abs(uv.y - band)) * sin(uv.y * 400.0 + uTime * 30.0);
+    float band = fract(turns(0.13) + uSeed);
+    uv.x += uGlitch * 0.03 * smoothstep(0.04, 0.0, abs(uv.y - band)) * sin(uv.y * 400.0 + ph(30.0));
   }
 
   /* ---- sample with RGB split ---- */
@@ -330,7 +350,7 @@ void main() {
 
   /* ---- ghost / double vision ---- */
   if (uGhost > 0.0) {
-    vec2 go = vec2(uGhostOffset * 0.06, -uGhostOffset * 0.03) + 0.004 * vec2(sin(uTime * 1.3), cos(uTime * 1.1));
+    vec2 go = vec2(uGhostOffset * 0.06, -uGhostOffset * 0.03) + 0.004 * vec2(sin(ph(1.3)), cos(ph(1.1)));
     col = mix(col, samp(uv + go, box), uGhost * 0.5);
   }
 
@@ -360,7 +380,7 @@ void main() {
   col = clamp(col, 0.0, 1.0);
   if (uHue > 0.0 || uHueSpeed > 0.0) {
     vec3 h = rgb2hsv(col);
-    h.x = fract(h.x + uHue + uTime * uHueSpeed * 0.2);
+    h.x = fract(h.x + uHue + turns(uHueSpeed * 0.2));
     col = hsv2rgb(h);
   }
 
@@ -374,7 +394,7 @@ void main() {
 
   /* ---- gradient map ---- */
   if (uGradMix > 0.0) {
-    float tt = lum(col) * uGradBands + uGradShift + uTime * uGradCycle * 0.3;
+    float tt = lum(col) * uGradBands + uGradShift + 2.0 * turns(uGradCycle * 0.15);
     tt = 1.0 - abs(1.0 - mod(tt, 2.0));   // ping-pong so bands don't seam
     col = mix(col, grad4(tt), uGradMix);
   }
@@ -414,7 +434,7 @@ void main() {
   if (uScanlines > 0.0) {
     float s = 0.5 + 0.5 * cos(fc.y / (uScanSize * uUnit) * 6.2831);
     col *= 1.0 - uScanlines * 0.6 * s;
-    float roll = fract(suv.y - uTime * 0.07);
+    float roll = fract(suv.y - turns(0.07));
     col += uScanlines * 0.08 * smoothstep(0.9, 1.0, roll);
   }
   col += (hash(fc + fract(uTime * 7.13) * 517.0) - 0.5) * uGrain * 0.5;
@@ -523,9 +543,13 @@ function draw(w, h) {
   gl.viewport(0, 0, w, h);
   gl.uniform2f(loc('uRes'), w, h);
   gl.uniform1f(loc('uUnit'), Math.max(w, h) / 1000);
-  gl.uniform1f(loc('uTime'), time);
+  // seamless loop: the clock wraps at the GIF length and the shader times every motion to it
+  const loop = loopLength();
+  const t = loop ? ((time % loop) + loop) % loop : time;
+  gl.uniform1f(loc('uTime'), t);
+  gl.uniform1f(loc('uLoop'), loop);
   const fps = state.boilFps;
-  gl.uniform1f(loc('uStepTime'), Math.floor(time * fps) / fps);
+  gl.uniform1f(loc('uStepTime'), Math.floor(t * fps) / fps);
   gl.uniform1f(loc('uSeed'), seed);
   gl.uniform1f(loc('uBypass'), bypass ? 1 : 0);
   for (const p of ALL) {
@@ -1053,18 +1077,24 @@ function toggleRecord() {
    GIF: step the effect clock frame by frame (exact GIF timing, not real
    time), find the colors in a first pass, encode in a second pass.
    --------------------------------------------------------------------- */
+// frame delay (1/100 s, the GIF unit), frame count and exact length from the toolbar menus
+function gifTiming() {
+  const delay = Math.round(100 / +$('#gifFps').value);
+  const n = Math.max(1, Math.round((+$('#recSecs').value * 100) / delay));
+  return { delay, n, secs: (n * delay) / 100 };
+}
+// 0 = no loop; otherwise the preview and the GIF repeat exactly every this many seconds
+const loopLength = () => ($('#chkLoop').checked ? gifTiming().secs : 0);
+
 let gifJob = null;
 async function exportGif() {
   if (gifJob) { gifJob.cancel = true; return; }           // second click = cancel
   if (busy || recorder || !images[current]) return;
   const im = images[current];
-  const secs = +$('#recSecs').value;
-  const fps = +$('#gifFps').value;
   const s = Math.min(1, +$('#gifSize').value / Math.max(im.src.width, im.src.height));
   const w = Math.max(1, Math.round(im.src.width * s));
   const h = Math.max(1, Math.round(im.src.height * s));
-  const delay = Math.round(100 / fps);                      // GIF delays are in 1/100 s
-  const n = Math.max(1, Math.round((secs * 100) / delay));
+  const { delay, n } = gifTiming();                         // frame n would equal frame 0 when looping
 
   const job = (gifJob = { cancel: false });
   const btn = $('#btnGif');
@@ -1103,7 +1133,8 @@ async function exportGif() {
     download(new Blob([bytes], { type: 'image/gif' }), `${im.name}_dreamrot.gif`);
     const size = bytes.length > 1048576 ? (bytes.length / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(bytes.length / 1024)) + ' KB';
     const still = enc.frames === 1 && n > 1 ? ' · nothing moves: turn on Boil, Glitch, Wave, Hue cycle… to animate it' : '';
-    status(`GIF saved ✔ ${w}×${h}, ${enc.frames} frame${enc.frames > 1 ? 's' : ''}, ${pal.size} colors, ${size}${still}`);
+    const looped = loopLength() && enc.frames > 1 ? ', seamless loop' : '';
+    status(`GIF saved ✔ ${w}×${h}, ${enc.frames} frame${enc.frames > 1 ? 's' : ''}, ${pal.size} colors, ${size}${looped}${still}`);
   } catch (err) {
     status(err.message === 'cancelled' ? 'GIF cancelled' : 'GIF failed: ' + err.message);
     if (err.message !== 'cancelled') console.error(err);
@@ -1155,6 +1186,13 @@ $('#btnSave').addEventListener('click', exportCurrent);
 $('#btnSaveAll').addEventListener('click', exportAll);
 $('#btnRecord').addEventListener('click', toggleRecord);
 $('#btnGif').addEventListener('click', exportGif);
+$('#chkLoop').addEventListener('change', (e) => {
+  dirty = true;
+  status(e.target.checked
+    ? `🔁 seamless loop on: the preview now repeats every ${gifTiming().secs}s, exactly like the GIF will`
+    : 'seamless loop off');
+});
+['#recSecs', '#gifFps'].forEach((id) => $(id).addEventListener('change', () => { dirty = true; }));
 $('#previewRes').addEventListener('change', () => { dirty = true; });
 
 const cmp = $('#btnCompare');
