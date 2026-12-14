@@ -86,6 +86,10 @@ const GROUPS = [
       + 'C64 palette: each pixel is checkered between its two closest Commodore 64 colors (as in Shadertoy MtjGRd); Colors / ch. is ignored'),
     R('ditherLevels', 'Colors / ch.', 2, 8, 1, 4, '6 = the old 216-color web-safe palette'),
     R('ditherScale', 'Dither size', 1, 8, 1, 2),
+    R('ditherTexture', 'Texture', 0, 1, 0.01, 0,
+      'Fakes a webcam feed under the dither: blotchy uneven light, a little color drift, sensor noise,\n'
+      + 'and no pure black or white, so flat colors get a living dithered texture instead of one fixed pattern'),
+    R('soften', 'Soften', 0, 1, 0.01, 0, 'Out-of-focus blur before the crunch, so edges melt into dithered gradients'),
   ]},
   { name: 'Screen', open: false, params: [
     R('scanlines', 'Scanlines', 0, 1, 0.01, 0),
@@ -169,11 +173,16 @@ const PRESETS = {
   'Dither: Ordered RGB': { dither: 1, ditherLevels: 2, ditherScale: 2, contrast: 1.1 },
   'Dither: RGB noise': { dither: 1, ditherType: 1, ditherLevels: 3, ditherScale: 1, saturation: 1.2 },
   'Dither: C64 palette': { dither: 1, ditherType: 2, ditherScale: 2, saturation: 1.3, contrast: 1.1 },
+  // MllSzj as it looks on a webcam: flat colors get a fake camera feed under the 8-color dither
+  'Dither: Textured RGB': {
+    dither: 1, ditherLevels: 2, ditherScale: 1, ditherTexture: 0.8, soften: 0.5, contrast: 1.35, saturation: 1.6,
+  },
 };
 const PRESET_NOTES = {
   'Dither: Ordered RGB': 'Ordered Bayer dithering, one bit per channel: only 8 pure colors (after Shadertoy MllSzj)',
   'Dither: RGB noise': 'Iestyn\'s RGB noise dither: red, green and blue each get their own scatter (after Shadertoy MslGR8, hornet\'s banding removal)',
   'Dither: C64 palette': '8×8 Bayer checkering between the two closest of 16 Commodore 64 colors (after Shadertoy MtjGRd, Flyguy\'s palette dithering)',
+  'Dither: Textured RGB': '8-color ordered dithering with a fake webcam feed underneath (soft focus, uneven light, sensor noise),\nso even flat colors come out textured (Shadertoy MllSzj on a camera)',
 };
 
 /* ---------------------------------------------------------------------
@@ -203,7 +212,7 @@ uniform float uGradMix, uGradBands, uGradShift, uGradCycle;
 uniform vec3  uC0, uC1, uC2, uC3;
 uniform float uInk, uInkThresh, uInkWidth, uInkFill, uThreshold, uThreshLevel;
 uniform vec3  uInkColor, uPaperColor;
-uniform float uPosterize, uDither, uDitherType, uDitherLevels, uDitherScale;
+uniform float uPosterize, uDither, uDitherType, uDitherLevels, uDitherScale, uDitherTexture, uSoften;
 uniform float uScanlines, uScanSize, uGrain, uVignette, uFlicker;
 uniform float uPalMode, uPalBias, uPalDither;
 #define PAL_MAX 16
@@ -276,8 +285,19 @@ vec4 tex(vec2 uv) {
 }
 vec2 lumAt(vec2 uv) { vec4 c = tex(uv); return vec2(lum(c.rgb), c.a); }   // brightness + opacity
 
-// box-filtered sample: a big pixel shows the average of its area, not one random speck
+// box-filtered sample: a big pixel shows the average of its area, not one random speck.
+// Soften turns it into a round out-of-focus blur: 24 taps on a golden-angle spiral.
 vec4 samp(vec2 uv, vec2 box) {
+  if (uSoften > 0.0) {
+    vec2 r = max(box * 0.5, uSoften * 10.0 * uUnit / uRes);
+    vec4 s = vec4(0.0);
+    for (int i = 0; i < 24; i++) {
+      float fi = float(i) + 0.5;
+      float a = fi * 2.3999632;
+      s += tex(uv + vec2(cos(a), sin(a)) * sqrt(fi / 24.0) * r);
+    }
+    return s / 24.0;
+  }
   if (box.x == 0.0) return tex(uv);
   vec4 s = vec4(0.0);
   for (int y = -1; y <= 1; y++)
@@ -496,10 +516,22 @@ void main() {
 
   /* ---- dither: Bayer 8×8 / RGB noise / C64 palette ---- */
   if (uDither > 0.0) {
-    vec2 dp = floor(fc / max(cellPx, uDitherScale * uUnit));
+    // whole pixels per dither cell, so a size-1 pattern stays a crisp 1-pixel grid
+    vec2 dp = floor(fc / max(cellPx, floor(uDitherScale * uUnit + 0.5)));
+    vec3 src = clamp(col, 0.0, 1.0);
+    if (uDitherTexture > 0.0) {
+      // fake camera feed under the dither, so flat colors don't sit on one fixed pattern:
+      // no pure 0 / 1, blotchy uneven light, a slow color drift, and per-cell sensor noise
+      vec2 tp = fc / uUnit + uSeed * 173.0;
+      float light = noise(tp / 140.0) * 0.6 + noise(tp / 45.0) * 0.4 - 0.5;
+      vec3 drift = vec3(noise(tp / 90.0 + 11.0), noise(tp / 90.0 + 37.0), noise(tp / 90.0 + 59.0)) - 0.5;
+      vec3 sensor = vec3(hash(dp + uSeed * 91.0), hash(dp + 17.3 + uSeed * 91.0), hash(dp + 41.9 + uSeed * 91.0)) - 0.5;
+      src = mix(vec3(0.5), src, 1.0 - 0.08 * uDitherTexture);
+      src = clamp(src + (light * 0.3 + drift * 0.12 + sensor * 0.14) * uDitherTexture, 0.0, 1.0);
+    }
     vec3 q;
     if (uDitherType > 1.5) {
-      q = c64Dither(clamp(col, 0.0, 1.0), bayer8(dp));
+      q = c64Dither(src, bayer8(dp));
     } else {
       // per-channel threshold in 0..1: Bayer is the same for r, g and b; Iestyn's RGB noise
       // (Portal 2, via Vlachos GDC 2015 and Shadertoy MslGR8) gives each channel its own scatter
@@ -507,7 +539,7 @@ void main() {
         ? fract(vec3(dot(vec2(171.0, 231.0), dp)) / vec3(103.0, 71.0, 97.0))
         : vec3(bayer8(dp));
       float n = uDitherLevels - 1.0;
-      q = clamp(floor(clamp(col, 0.0, 1.0) * n + th) / n, 0.0, 1.0);
+      q = clamp(floor(src * n + th) / n, 0.0, 1.0);
     }
     col = mix(col, q, uDither);
   }
@@ -1173,7 +1205,7 @@ const snap = (p, v) => {
 };
 
 // Params that wreck everything when randomized too often get lower odds
-const RANDOM_ODDS = { invert: 0.08, kaleido: 0.1, mirror: 0.15, threshold: 0.12, inkFill: 0.15, swirl: 0.15, brightness: 0.2 };
+const RANDOM_ODDS = { invert: 0.08, kaleido: 0.1, mirror: 0.15, threshold: 0.12, inkFill: 0.15, swirl: 0.15, brightness: 0.2, soften: 0.12 };
 
 function randomize() {
   const v = { ...DEFAULTS };
