@@ -79,7 +79,11 @@ const GROUPS = [
   ]},
   { name: 'Crunch', open: false, params: [
     R('posterize', 'Posterize', 0, 16, 1, 0, 'Levels per channel (0 = off)'),
-    R('dither', 'Dither', 0, 1, 0.01, 0, 'Ordered Bayer dithering, 90s style'),
+    R('dither', 'Dither', 0, 1, 0.01, 0, 'Dithering, 90s style (pick the pattern under Dither type)'),
+    S('ditherType', 'Dither type', [['Bayer 8×8', 0], ['RGB noise', 1], ['C64 palette', 2]], 0,
+      'Bayer 8×8: the classic ordered cross-hatch\n'
+      + 'RGB noise: a different scatter for red, green and blue (Iestyn\'s Portal 2 dither, as in Shadertoy MslGR8)\n'
+      + 'C64 palette: each pixel is checkered between its two closest Commodore 64 colors (as in Shadertoy MtjGRd); Colors / ch. is ignored'),
     R('ditherLevels', 'Colors / ch.', 2, 8, 1, 4, '6 = the old 216-color web-safe palette'),
     R('ditherScale', 'Dither size', 1, 8, 1, 2),
   ]},
@@ -161,6 +165,15 @@ const PRESETS = {
     kaleido: 6, contrast: 1.4, saturation: 1.3, gradMix: 0.5, gradBands: 2, clay: 0.5, inkWidth: 2,
     boil: 0.3, vignette: 0.9, grain: 0.15,
   },
+  // the three dither presets below follow Shadertoy MllSzj, MslGR8 and MtjGRd
+  'Dither: Ordered RGB': { dither: 1, ditherLevels: 2, ditherScale: 2, contrast: 1.1 },
+  'Dither: RGB noise': { dither: 1, ditherType: 1, ditherLevels: 3, ditherScale: 1, saturation: 1.2 },
+  'Dither: C64 palette': { dither: 1, ditherType: 2, ditherScale: 2, saturation: 1.3, contrast: 1.1 },
+};
+const PRESET_NOTES = {
+  'Dither: Ordered RGB': 'Ordered Bayer dithering, one bit per channel: only 8 pure colors (after Shadertoy MllSzj)',
+  'Dither: RGB noise': 'Iestyn\'s RGB noise dither: red, green and blue each get their own scatter (after Shadertoy MslGR8, hornet\'s banding removal)',
+  'Dither: C64 palette': '8×8 Bayer checkering between the two closest of 16 Commodore 64 colors (after Shadertoy MtjGRd, Flyguy\'s palette dithering)',
 };
 
 /* ---------------------------------------------------------------------
@@ -190,7 +203,7 @@ uniform float uGradMix, uGradBands, uGradShift, uGradCycle;
 uniform vec3  uC0, uC1, uC2, uC3;
 uniform float uInk, uInkThresh, uInkWidth, uInkFill, uThreshold, uThreshLevel;
 uniform vec3  uInkColor, uPaperColor;
-uniform float uPosterize, uDither, uDitherLevels, uDitherScale;
+uniform float uPosterize, uDither, uDitherType, uDitherLevels, uDitherScale;
 uniform float uScanlines, uScanSize, uGrain, uVignette, uFlicker;
 uniform float uPalMode, uPalBias, uPalDither;
 #define PAL_MAX 16
@@ -274,6 +287,40 @@ vec4 samp(vec2 uv, vec2 box) {
 }
 
 float cdist(vec3 a, vec3 b) { vec3 d = a - b; return dot(d * d, vec3(0.3, 0.59, 0.11)); }
+
+// palette dither: find the two palette colors closest to c, work out how far c sits
+// from the first toward the second, and let the Bayer threshold th pick one in that ratio.
+// The 16 colors are the Commodore 64's (Pepto's measured values).
+vec3 c64Dither(vec3 c, float th) {
+  vec3 P[16];
+  P[0]  = vec3(  0.0,   0.0,   0.0);   // black
+  P[1]  = vec3(255.0, 255.0, 255.0);   // white
+  P[2]  = vec3(104.0,  55.0,  43.0);   // red
+  P[3]  = vec3(112.0, 164.0, 178.0);   // cyan
+  P[4]  = vec3(111.0,  61.0, 134.0);   // purple
+  P[5]  = vec3( 88.0, 141.0,  67.0);   // green
+  P[6]  = vec3( 53.0,  40.0, 121.0);   // blue
+  P[7]  = vec3(184.0, 199.0, 111.0);   // yellow
+  P[8]  = vec3(111.0,  79.0,  37.0);   // orange
+  P[9]  = vec3( 67.0,  57.0,   0.0);   // brown
+  P[10] = vec3(154.0, 103.0,  89.0);   // light red
+  P[11] = vec3( 68.0,  68.0,  68.0);   // dark grey
+  P[12] = vec3(108.0, 108.0, 108.0);   // grey
+  P[13] = vec3(154.0, 210.0, 132.0);   // light green
+  P[14] = vec3(108.0,  94.0, 181.0);   // light blue
+  P[15] = vec3(149.0, 149.0, 149.0);   // light grey
+  vec3 c1 = vec3(0.0), c2 = vec3(0.0);
+  float d1 = 1e9, d2 = 1e9;
+  for (int k = 0; k < 16; k++) {
+    vec3 p = P[k] / 255.0;
+    float d = cdist(c, p);
+    if (d < d1) { d2 = d1; c2 = c1; d1 = d; c1 = p; }
+    else if (d < d2) { d2 = d; c2 = p; }
+  }
+  vec3 w = vec3(0.3, 0.59, 0.11), e = c2 - c1;
+  float t = clamp(dot((c - c1) * w, e) / max(dot(e * w, e), 1e-6), 0.0, 1.0);
+  return th < t ? c2 : c1;
+}
 
 void main() {
   if (uBypass > 0.5) {
@@ -447,12 +494,21 @@ void main() {
     alpha = na;
   }
 
-  /* ---- ordered dither ---- */
+  /* ---- dither: Bayer 8×8 / RGB noise / C64 palette ---- */
   if (uDither > 0.0) {
     vec2 dp = floor(fc / max(cellPx, uDitherScale * uUnit));
-    float bb = bayer8(dp) - 0.5;
-    float n = uDitherLevels - 1.0;
-    vec3 q = clamp(floor(clamp(col, 0.0, 1.0) * n + 0.5 + bb) / n, 0.0, 1.0);
+    vec3 q;
+    if (uDitherType > 1.5) {
+      q = c64Dither(clamp(col, 0.0, 1.0), bayer8(dp));
+    } else {
+      // per-channel threshold in 0..1: Bayer is the same for r, g and b; Iestyn's RGB noise
+      // (Portal 2, via Vlachos GDC 2015 and Shadertoy MslGR8) gives each channel its own scatter
+      vec3 th = uDitherType > 0.5
+        ? fract(vec3(dot(vec2(171.0, 231.0), dp)) / vec3(103.0, 71.0, 97.0))
+        : vec3(bayer8(dp));
+      float n = uDitherLevels - 1.0;
+      q = clamp(floor(clamp(col, 0.0, 1.0) * n + th) / n, 0.0, 1.0);
+    }
     col = mix(col, q, uDither);
   }
 
@@ -1046,6 +1102,7 @@ function renderPresets() {
     b.className = 'btn' + (name === activePreset ? ' active' : '');
     b.textContent = name;
     b.dataset.name = name;
+    if (!custom && PRESET_NOTES[name]) b.title = PRESET_NOTES[name];
     b.addEventListener('click', () => applyValues(values, name));
     if (custom) {
       const x = document.createElement('span');
